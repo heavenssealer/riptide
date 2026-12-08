@@ -263,6 +263,7 @@ struct MoeCalibration final {
   // never.
   uint32_t wideTileRoutes;
   uint32_t softcapPrefillSmallTileRoutes = 1;
+  bool m1RoutedGateUp = false;
 };
 
 // The DFlash2 draft's decode kernels: the threadgroups every four cores keep
@@ -746,7 +747,7 @@ inline constexpr uint32_t kApple10ProMoeFromCores = 20;
 inline constexpr MoeCalibration kApple10ProMoe{.wideTileRoutes = 64};
 inline constexpr MoeCalibration kApple10SixteenCoreMoe{.wideTileRoutes = 128};
 inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
-inline constexpr MoeCalibration kApple7Moe{.wideTileRoutes = kNever, .softcapPrefillSmallTileRoutes = 4};
+inline constexpr MoeCalibration kApple7Moe{.wideTileRoutes = kNever, .softcapPrefillSmallTileRoutes = 4, .m1RoutedGateUp = true};
 // The expert passes' K partitions follow the staged tile's wave law (they are
 // staged tiles of the same 64 threads a column pair): a pass splits K where its
 // grid holds fewer than `saturating` (6) threadgroups a core, which stream

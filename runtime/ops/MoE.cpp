@@ -388,9 +388,14 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
     addInt8Experts(graph, buffers, weights, plan);
   } else {
     const MoeShape shape = plan.shape();
+    // The routed kernel gathers the same bf16 inputs in registers and uses the same column/MMA
+    // reduction for Q4_K. Skip the per-layer write and read of one full hidden row per route.
+    const auto gateFormat = weights.gate.routed.formatId;
+    const bool directFormat = gateFormat == weights.up.routed.formatId &&
+                              (gateFormat == GGUF_FMT_NVFP4 || (plan.configuration().directQ4K && gateFormat == GGUF_FMT_Q4K));
     const bool direct = plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 &&
                         shape.gateSoftcap && !shape.sharedSlices && shape.routesPerToken() == 8 &&
-                        weights.gate.routed.formatId == GGUF_FMT_NVFP4 && weights.up.routed.formatId == GGUF_FMT_NVFP4;
+                        directFormat;
     if (!direct) addGather(graph, buffers, plan);
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL, direct);
   }

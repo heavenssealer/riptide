@@ -427,6 +427,8 @@ struct MoeConfig final {
   // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
   // rows its in-place matmul is compiled for.
   uint32_t narrowRows = MOE_NARROW_ROWS;
+  // The M1 Max decode plan may use the routed-input kernel for Q4_K experts.
+  bool directQ4K = false;
   bool operator==(const MoeConfig &) const = default;
 };
 

@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 #include <variant>
 
 namespace splash::ops {
@@ -612,6 +614,13 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // 8-row tiles read them again for each further 8 routes (a block's rows
   // route alike).
   config.narrowRows = calibration.moe.narrowRows;
+  static const bool kitaniDirect = [] {
+    const char *option = std::getenv("SPLASH_M1_KITANI_OPT");
+    return option && std::string_view(option) == "1";
+  }();
+  config.directQ4K = kitaniDirect && calibration.moe.m1RoutedGateUp && calibration.cores == 32 &&
+                     step == StepKind::Decode && rows <= SPLASH_TARGET_VERIFY_ROWS &&
+                     shape.hiddenSize == 2048 && shape.expertIntermediateSize == 512 && shape.experts == 256;
   config.expertTile = !calibration.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= smallTileRoutes * shape.experts ? MoeExpertTile::M8

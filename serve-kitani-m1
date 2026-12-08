@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+trial="$root/../splash-trial"
+release="$trial/release/splash-1.7.7-m1.1-arm64-macos26"
+model=$(cat "$trial/prepare-kitani-strict.log")
+weight="$model/target/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
+[ -f "$weight" ] || { echo 'Kitani Q4_K_M is missing from the prepared target.' >&2; exit 1; }
+: "${SPLASH_M1_KITANI_OPT:=0}"
+case "$SPLASH_M1_KITANI_OPT" in 0|1) ;; *) echo 'SPLASH_M1_KITANI_OPT must be 0 or 1.' >&2; exit 2 ;; esac
+export SPLASH_M1_KITANI_OPT SPLASH_DATA_DIR="$trial/data" PYTHONPATH="$root" HF_HUB_OFFLINE=1
+exec "$release/python/bin/python3" -s -P -u -m server.server "$model" \
+    --binary "$root/build/splash" --model local/kitani --host 127.0.0.1 --port "${SPLASH_PORT:-18188}" \
+    --max-context 262144 --max-cache-disk 0 --weights original --verify-rows all \
+    --cached-states exact --kv-format bf16 --idle-release 5m --default-reasoning-effort none "$@"
