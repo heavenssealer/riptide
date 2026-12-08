@@ -124,7 +124,8 @@ inline void column_dot_rows_independent(RowInput row_input, uint rows, uint inpu
 template <class F, ushort Rows>
 inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, device uchar *a0, device uchar *a1,
                             device uchar *ameta, device uchar *b0, device uchar *b1, device uchar *bmeta, uint column,
-                            threadgroup half2 *tl, thread float (&first)[Rows], thread float (&second)[Rows]) {
+                            threadgroup half2 *tl, thread float (&first)[Rows], thread float (&second)[Rows],
+                            uint begin = 0, uint limit = ~0u) {
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
   const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
@@ -133,9 +134,12 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
   device uchar *tb0 = b0 + at * F::P0, *tb1 = b1 + at * F::P1, *tbmeta = bmeta + meta_at * F::MetaBytes;
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) first[r] = second[r] = 0.0f;
-  typename F::Payload wa = F::load(ta0, ta1), wb = F::load(tb0, tb1);
-  typename F::Meta ma = F::loadMeta(tameta), mb = F::loadMeta(tbmeta);
-  for (uint g = 0; g < groups; ++g) {
+  const uint end = min(limit, groups);
+  const ulong w = ulong(begin) * QUANT_TILE_ROWS, m = ulong(begin / F::MetaGroups) * QUANT_TILE_ROWS;
+  typename F::Payload wa = F::load(ta0 + w * F::P0, ta1 + w * F::P1),
+                      wb = F::load(tb0 + w * F::P0, tb1 + w * F::P1);
+  typename F::Meta ma = F::loadMeta(tameta + m * F::MetaBytes), mb = F::loadMeta(tbmeta + m * F::MetaBytes);
+  for (uint g = begin; g < end; ++g) {
     half4 va[8], vb[8];
     dequant32_chunks<F>(wa, ma, ushort(g % F::MetaGroups), tl,
                         [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
@@ -147,7 +151,7 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
                           vb[c] = lo;
                           vb[4 + c] = hi;
                         });
-    if (g + 1 < groups) {
+    if (g + 1 < end) {
       wa = F::load(ta0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, ta1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
       wb = F::load(tb0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tb1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
       if ((g + 1) / F::MetaGroups != g / F::MetaGroups) {

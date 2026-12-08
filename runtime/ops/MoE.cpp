@@ -188,8 +188,12 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
     const char *option = std::getenv("SPLASH_M1_PAIR_Q4K");
     return option && std::string_view(option) == "1";
   }();
+  static const bool shuffleQ4K = [] {
+    const char *option = std::getenv("SPLASH_M1_SHUFFLE_Q4K");
+    return option && std::string_view(option) == "1";
+  }();
   const std::string gateKernel = kitani
-      ? (pairedQ4K ? "kitani_q4k_gate_up_pair" : "kitani_q4k_gate_up_routed9")
+      ? (shuffleQ4K ? "kitani_q4k_gate_up_shuffle" : pairedQ4K ? "kitani_q4k_gate_up_pair" : "kitani_q4k_gate_up_routed9")
       : kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : "");
   graph.add(gateKernel,
             std::move(gateUpBuffers),

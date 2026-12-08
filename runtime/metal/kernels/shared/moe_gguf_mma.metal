@@ -234,7 +234,7 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMm
 // lanes. IQ2_XXS and IQ2_S gate and up run column_dot on their own simdgroups, which beat their pair at pooled routing
 // (a verify's rows sharing their experts) on an M2 Max; their decode layer runs 8 to 32 rows 16-19% faster at random
 // routing and 1-4% at pooled than on the 8-row MMA. Other tiles run the MMAs that hold their live rows.
-template <ushort Rows, ushort Tables, uint Shared, bool Softcap = false, uint Routes = 0, bool PairedQ4K = false>
+template <ushort Rows, ushort Tables, uint Shared, bool Softcap = false, uint Routes = 0, bool PairedQ4K = false, bool ParallelK = false>
 kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                         device const MoeTileDescriptor *tiles [[buffer(1)]],
                                         device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]],
@@ -302,16 +302,39 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     // share the original activation and retire together. The partner threadgroup's
     // simdgroups cover its columns. For MMA tiles the original path remains in use.
     if (column) {
-      if (group.x % 2) return;
-      const uint pairColumn = origin + simd_group * kColumns + simd_lane;
+      if constexpr (!ParallelK) {
+        if (group.x % 2) return;
+      }
+      // With K parallel, one SIMD group covers 16 columns; lanes 0..15 and 16..31
+      // independently evaluate consecutive groups of 32 inputs for the same columns.
+      const uint pairColumn = ParallelK ? origin + simd_group * 16 + simd_lane % 16
+                                        : origin + simd_group * kColumns + simd_lane;
       const float gateScale = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
       const float upScale = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
       static_assert(FmtQ4K::Kind != QuantCodebook, "the pair kernel needs no codebook");
       for (uint row = 0; row < tile.rows; ++row) {
         float g[1], u[1];
-        column_dot_pair<FmtQ4K, 1>(row_input(row), 1, K, gs.w0, gs.w1, gs.meta,
-                                   us.w0, us.w1, us.meta, pairColumn, tl, g, u);
-        output[out + ulong(row) * N + pairColumn] = product(u[0] * upScale, bfloat(g[0] * gateScale));
+        if constexpr (ParallelK) {
+          float gateSum = 0, upSum = 0;
+          for (uint base = 0; base < 2048 / 32; base += 2) {
+            const uint part = base + simd_lane / 16;
+            column_dot_pair<FmtQ4K, 1>(row_input(row), 1, 2048, gs.w0, gs.w1, gs.meta,
+                                       us.w0, us.w1, us.meta, pairColumn, tl, g, u, part, part + 1);
+            const float otherGate = simd_shuffle_xor(g[0], 16);
+            const float otherUp = simd_shuffle_xor(u[0], 16);
+            // The low lane adds group base then base+1, in the reference's fp32 order.
+            gateSum += g[0];
+            gateSum += otherGate;
+            upSum += u[0];
+            upSum += otherUp;
+          }
+          if (simd_lane < 16)
+            output[out + ulong(row) * N + pairColumn] = product(upSum * upScale, bfloat(gateSum * gateScale));
+        } else {
+          column_dot_pair<FmtQ4K, 1>(row_input(row), 1, K, gs.w0, gs.w1, gs.meta,
+                                     us.w0, us.w1, us.meta, pairColumn, tl, g, u);
+          output[out + ulong(row) * N + pairColumn] = product(u[0] * upScale, bfloat(g[0] * gateScale));
+        }
       }
       return;
     }
@@ -427,6 +450,8 @@ using MoeExpertGgufMmaGateUpKernel = void(device bfloat *, device const MoeTileD
                                           device uchar *, device uchar *, device bfloat *, device const uint *,
                                           device const float *, constant MoeGgufGateUpParams &, constant ulong *, uint2, uint, uint);
 #ifdef SPLASH_KITANI_PAIR_ONLY
+template [[host_name("kitani_q4k_gate_up_shuffle")]] kernel MoeExpertGgufMmaGateUpKernel
+    moe_expert_gguf_mma_gate_up<8, 1, 1, false, 9, true, true>;
 template [[host_name("kitani_q4k_gate_up_pair")]] kernel MoeExpertGgufMmaGateUpKernel
     moe_expert_gguf_mma_gate_up<8, 1, 1, false, 9, true>;
 template [[host_name("kitani_q4k_gate_up_routed9")]] kernel MoeExpertGgufMmaGateUpKernel

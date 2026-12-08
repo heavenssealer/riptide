@@ -4,15 +4,16 @@ Ce moteur dérive de [paperniuk/splash 1.7.7-m1.1](https://github.com/paperniuk/
 
 ## Lancer une variante
 
-Exécuter une seule des trois commandes dans ce checkout. Arrêter le processus au premier plan avant de changer de variante.
+Exécuter une seule des quatre commandes dans ce checkout. Arrêter le processus au premier plan avant de changer de variante.
 
 ```sh
 ./serve-kitani-m1
 SPLASH_M1_KITANI_OPT=1 ./serve-kitani-m1
 SPLASH_M1_KITANI_OPT=1 SPLASH_M1_PAIR_Q4K=1 ./serve-kitani-m1
+SPLASH_M1_KITANI_OPT=1 SPLASH_M1_SHUFFLE_Q4K=1 ./serve-kitani-m1
 ```
 
-La première commande sert de témoin. La deuxième charge le shader qui lit les activations à leur adresse d'origine. La troisième utilise en plus un shader qui calcule ensemble les projections gate et up des experts à une ou deux lignes actives. Les trois commandes servent `local/kitani` sur `127.0.0.1:18188/v1`, réutilisent les poids et le draft du dossier voisin `splash-trial` et conservent les mêmes réglages de validation complète, les états de cache exacts, le KV bf16 et la fenêtre de 262 144 tokens.
+La première commande sert de témoin. La deuxième charge le shader qui lit les activations à leur adresse d'origine. La troisième utilise en plus un shader qui calcule ensemble les projections gate et up des experts à une ou deux lignes actives. La quatrième commande répartit deux groupes de 32 coefficients sur les deux moitiés de chaque SIMD. La première moitié reçoit la somme partielle de la seconde par échange de registre et ajoute les deux groupes dans leur ordre initial. Le profil identifie ce calcul par `kitani_q4k_gate_up_shuffle`. Les quatre commandes servent `local/kitani` sur `127.0.0.1:18188/v1`, réutilisent les poids et le draft du dossier voisin `splash-trial` et conservent les mêmes réglages de validation complète, les états de cache exacts, le KV bf16 et la fenêtre de 262 144 tokens.
 
 ## Fonctionnement du shader Metal
 
