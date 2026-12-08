@@ -207,6 +207,7 @@ using MoeExpertGgufMmaDownKernel = void(device bfloat *, device const MoeTileDes
                                         device uchar *, device uchar *, device uchar *, device bfloat *,
                                         device const uint *, device const float *, constant MoeGgufExpertParams &, constant ulong *, uint2,
                                         uint, uint);
+#ifndef SPLASH_KITANI_PAIR_ONLY
 template [[host_name("moe_expert_gguf_mma_m8_down")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 1>;
 template [[host_name("moe_expert_gguf_mma_m32_down")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 1>;
 // Flint's shared expert of two slices (CompiledMoeRouting "_s2").
@@ -215,6 +216,8 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s2")]] kernel MoeExpertGgufMm
 
 template [[host_name("moe_expert_gguf_mma_m8_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 0>;
 template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 0>;
+
+#endif
 
 // Gate and up in one pass: the bindings and grid of moe_expert_gguf_m<rows>_gate_up (kernels/shared/moe_gguf.metal),
 // threadgroup (x, y) a gate and an up simdgroup on the same 32 columns of tile y of the pass's range. The gate
@@ -231,7 +234,7 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMm
 // lanes. IQ2_XXS and IQ2_S gate and up run column_dot on their own simdgroups, which beat their pair at pooled routing
 // (a verify's rows sharing their experts) on an M2 Max; their decode layer runs 8 to 32 rows 16-19% faster at random
 // routing and 1-4% at pooled than on the 8-row MMA. Other tiles run the MMAs that hold their live rows.
-template <ushort Rows, ushort Tables, uint Shared, bool Softcap = false, uint Routes = 0>
+template <ushort Rows, ushort Tables, uint Shared, bool Softcap = false, uint Routes = 0, bool PairedQ4K = false>
 kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                         device const MoeTileDescriptor *tiles [[buffer(1)]],
                                         device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]],
@@ -256,8 +259,13 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   const MoeGgufSegment us = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
                                                      p.up_routed_format, p.up_shared_format, slots, chunks,
                                                      p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
+  // Kitani has a real shared gate tensor. All four Q4_K projections have zero-sized
+  // plane 1, so the native graph binds its route IDs in the shared gate plane-1 slot.
+  // The older shared-less Inkling kernel uses its vacant plane-0 slot instead.
+  constexpr bool Kitani = Shared == 1 && Routes == 9;
+  device const uchar *routedRows = Kitani ? gsw1 : gsw0;
   const uint K = p.input_size, N = p.output_size;
-  static_assert(!Routes || (Rows == 8 && Shared == 0), "direct input uses one routed fragment");
+  static_assert(!Routes || (Rows == 8 && (Shared == 0 || Kitani)), "direct input uses one routed fragment");
   device bfloat *x = Routes ? input : input + ulong(tile.first_row) * K;
   const ulong out = ulong(tile.first_row) * N;
   // A split pass's MOE_MMA_SPLIT threadgroups (moe_mma_split_format): the first runs an MMA tile, and of a column
@@ -271,7 +279,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   // tiles take the column tile only where both projections' formats run it on the grid path.
   const auto row_input = [&](uint r) -> device const bfloat * {
     if constexpr (Routes)
-      return input + ulong(reinterpret_cast<device const uint *>(gsw0)[tile.first_row + r] / Routes) * K;
+      return input + ulong(reinterpret_cast<device const uint *>(routedRows)[tile.first_row + r] / Routes) * K;
     else
       return x + ulong(r) * K;
   };
@@ -288,6 +296,26 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     if constexpr (Softcap) return bfloat(SoftcappedSwiglu<4, 25>::value(u, float(g)));
     return bfloat(u * splash_silu(float(g)));
   };
+  if constexpr (PairedQ4K) {
+    static_assert(Rows == 8 && Kitani && !Softcap, "Kitani Q4_K routed kernel");
+    // A SIMD lane owns both outputs for the same column. Two independent fp32 chains
+    // share the original activation and retire together. The partner threadgroup's
+    // simdgroups cover its columns. For MMA tiles the original path remains in use.
+    if (column) {
+      if (group.x % 2) return;
+      const uint pairColumn = origin + simd_group * kColumns + simd_lane;
+      const float gateScale = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
+      const float upScale = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
+      static_assert(FmtQ4K::Kind != QuantCodebook, "the pair kernel needs no codebook");
+      for (uint row = 0; row < tile.rows; ++row) {
+        float g[1], u[1];
+        column_dot_pair<FmtQ4K, 1>(row_input(row), 1, K, gs.w0, gs.w1, gs.meta,
+                                   us.w0, us.w1, us.meta, pairColumn, tl, g, u);
+        output[out + ulong(row) * N + pairColumn] = product(u[0] * upScale, bfloat(g[0] * gateScale));
+      }
+      return;
+    }
+  }
   if (gate_column && up_column) {
     // As many simdgroups as the two passes' column tiles run: the even threadgroup's two take the odd one's columns
     // (N is a multiple of the passes' 64 columns, so every odd threadgroup has an even one).
@@ -373,7 +401,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     return;
   }
   // Both simdgroups run the MMAs of the tile's live rows, which the tile gives them alike.
-  const auto inputs = moe_mma_inputs<Routes>(input, gsw0, tile, K, l);
+  const auto inputs = moe_mma_inputs<Routes>(input, routedRows, tile, K, l);
   moe_mma_live_rows<Rows>(tile.rows, [&](auto fragments) {
     constexpr uint FM = decltype(fragments)::value;
     float2 acc[FN][FM];
@@ -398,6 +426,12 @@ using MoeExpertGgufMmaGateUpKernel = void(device bfloat *, device const MoeTileD
                                           device uchar *, device uchar *, device uchar *, device uchar *,
                                           device uchar *, device uchar *, device bfloat *, device const uint *,
                                           device const float *, constant MoeGgufGateUpParams &, constant ulong *, uint2, uint, uint);
+#ifdef SPLASH_KITANI_PAIR_ONLY
+template [[host_name("kitani_q4k_gate_up_pair")]] kernel MoeExpertGgufMmaGateUpKernel
+    moe_expert_gguf_mma_gate_up<8, 1, 1, false, 9, true>;
+template [[host_name("kitani_q4k_gate_up_routed9")]] kernel MoeExpertGgufMmaGateUpKernel
+    moe_expert_gguf_mma_gate_up<8, 1, 1, false, 9, false>;
+#else
 #define MOE_MMA_GATE_UP(R)                                                                                      \
   template [[host_name("moe_expert_gguf_mma_m" #R "_gate_up")]] kernel MoeExpertGgufMmaGateUpKernel            \
       moe_expert_gguf_mma_gate_up<R, 1, 1>;                                                                     \
@@ -421,3 +455,4 @@ template [[host_name("moe_expert_gguf_mma_m8_gate_up_mixed_s0_softcap4_25")]] ke
     moe_expert_gguf_mma_gate_up<8, 2, 0, true>;
 template [[host_name("moe_expert_gguf_mma_m32_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufMmaGateUpKernel
     moe_expert_gguf_mma_gate_up<32, 2, 0, true>;
+#endif

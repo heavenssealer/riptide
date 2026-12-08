@@ -21,6 +21,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <iomanip>
@@ -39,6 +40,7 @@
 
 namespace splash::metal {
 namespace {
+#include "kitani-kernel.inc"
 
 // The accelerator entry that backs a Metal device publishes gpu-core-count.
 // The device's registry ID names that entry or a child of it; the first
@@ -1412,6 +1414,7 @@ struct MetalBackend::Impl {
     // Allocations hold it weakly: they may outlive the backend.
     std::shared_ptr<Residency> residency;
     __strong id<MTLLibrary> library = nil;
+    __strong id<MTLLibrary> kitaniLibrary = nil;
     // Looked up for every dispatch when its command is prepared, which the
     // GPU may be waiting for; a hit allocates nothing. Used only by the
     // submitting thread.
@@ -1531,7 +1534,8 @@ struct MetalBackend::Impl {
                 @autoreleasepool {
                     const auto started = AwakeClock::now();
                     try {
-                        created[index].pipeline = createPipeline(device, library, requested[index].name,
+                        id<MTLLibrary> selected = requested[index].name.starts_with("kitani_q4k_gate_up_") ? kitaniLibrary : library;
+                        created[index].pipeline = createPipeline(device, selected, requested[index].name,
                                                                  requested[index].constants, staged);
                     } catch (...) {
                         created[index].failure = std::current_exception();
@@ -2532,6 +2536,18 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
 
         impl_->library = loadLibrary(impl_->device, metallibPath);
+        const char *direct = std::getenv("SPLASH_M1_KITANI_OPT");
+        if (direct && std::string_view(direct) == "1" &&
+            impl_->capabilities.appleGpuFamily == 7 && impl_->capabilities.plannedGpuCores() == 32) {
+            NSError *error = nil;
+            NSString *source = [[NSString alloc] initWithBytesNoCopy:const_cast<char *>(kKitaniShader)
+                                                              length:sizeof(kKitaniShader) - 1
+                                                            encoding:NSUTF8StringEncoding freeWhenDone:NO];
+            MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+            options.languageVersion = MTLLanguageVersion4_0;
+            impl_->kitaniLibrary = [impl_->device newLibraryWithSource:source options:options error:&error];
+            if (!impl_->kitaniLibrary) throw MetalBackendError("cannot compile paired Metal source: " + errorDescription(error));
+        }
         impl_->hostStepLibraryPath =
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or

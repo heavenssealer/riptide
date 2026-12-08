@@ -7,6 +7,7 @@
 #include "ops/BufferExtent.hpp"
 #include "ops/LaneBindings.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <memory>
@@ -175,13 +176,22 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   // One pair table where gate and up share their formats, one each otherwise.
   const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
   const std::string activation(compiledRouting(shape).activationSuffix);
+  const bool kitani = direct && shape.sharedSlices == 1;
   metal::BufferList gateUpBuffers{
       (direct || plan.narrow()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
-      direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
+      direct && !kitani ? scratch.groupedRoutes : gate.shared.plane0,
+      kitani ? scratch.groupedRoutes : gate.shared.plane1Slot(), gate.shared.meta,
       up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots, weights.expertScales};
   // Only staged kernels bind grouped routes in a separate slot.
   if (!mma) gateUpBuffers.push_back(scratch.groupedRoutes);
-  graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : ""),
+  static const bool pairedQ4K = [] {
+    const char *option = std::getenv("SPLASH_M1_PAIR_Q4K");
+    return option && std::string_view(option) == "1";
+  }();
+  const std::string gateKernel = kitani
+      ? (pairedQ4K ? "kitani_q4k_gate_up_pair" : "kitani_q4k_gate_up_routed9")
+      : kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : "");
+  graph.add(gateKernel,
             std::move(gateUpBuffers),
             MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
                                 up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
@@ -390,12 +400,13 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
     const MoeShape shape = plan.shape();
     // The routed kernel gathers the same bf16 inputs in registers and uses the same column/MMA
     // reduction for Q4_K. Skip the per-layer write and read of one full hidden row per route.
-    const auto gateFormat = weights.gate.routed.formatId;
-    const bool directFormat = gateFormat == weights.up.routed.formatId &&
-                              (gateFormat == GGUF_FMT_NVFP4 || (plan.configuration().directQ4K && gateFormat == GGUF_FMT_Q4K));
-    const bool direct = plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 &&
-                        shape.gateSoftcap && !shape.sharedSlices && shape.routesPerToken() == 8 &&
-                        directFormat;
+    const bool kitani = plan.configuration().directQ4K && !shape.gateSoftcap && shape.sharedGate &&
+                        shape.sharedSlices == 1 && shape.routesPerToken() == 9 &&
+                        weights.gate.routed.formatId == GGUF_FMT_Q4K && weights.up.routed.formatId == GGUF_FMT_Q4K &&
+                        weights.gate.shared.formatId == GGUF_FMT_Q4K && weights.up.shared.formatId == GGUF_FMT_Q4K;
+    const bool inkling = shape.gateSoftcap && !shape.sharedSlices && shape.routesPerToken() == 8 &&
+                         weights.gate.routed.formatId == GGUF_FMT_NVFP4 && weights.up.routed.formatId == GGUF_FMT_NVFP4;
+    const bool direct = plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 && (kitani || inkling);
     if (!direct) addGather(graph, buffers, plan);
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL, direct);
   }

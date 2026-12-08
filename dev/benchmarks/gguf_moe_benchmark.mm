@@ -100,7 +100,7 @@ void allocate(MetalBackend &backend, MoeBuffers &m, const MoePlan &plan) {
 enum class Routing { Random, Pooled };
 
 int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool int8, Fmt gateUpFormat, Fmt downFormat,
-           Fmt sharedFormat, bool tiles, bool partitions) {
+           Fmt sharedFormat, bool tiles, bool partitions, bool kitaniCheck) {
   const uint32_t H = shape.hiddenSize, I = shape.expertIntermediateSize, E = shape.experts,
                  topK = shape.expertsPerToken;
   std::mt19937 local(9);
@@ -195,6 +195,53 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
          backend.capabilities().gpuCoreCount, H, I, E, topK,
          shape.router == splash::ops::MoeRouter::Softmax ? "softmax" : "sigmoid", shape.sharedSlices,
          shape.sharedGate ? " gated" : "", fmtName(gateUpFormat), fmtName(downFormat), fmtName(sharedFormat), rounds);
+  if (kitaniCheck) {
+    for (uint32_t rows : {1u, 2u, 8u, 16u}) {
+      for (Routing routing : {Routing::Random, Routing::Pooled}) {
+        auto direct = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode);
+        auto original = direct.configuration();
+        original.directQ4K = false;
+        Layers reference = layers(MoE::plan(shape, rows, original), routing);
+        Layers candidate;
+        candidate.buffers = reference.buffers;
+        for (MoeBuffers &buf : candidate.buffers) splash::test::addMoeStep(candidate.graph, buf, gguf, direct);
+        const auto selected = std::ranges::find_if(candidate.graph.dispatches(), [](const auto &op) {
+          return op.pipelineName.starts_with("kitani_q4k_gate_up_");
+        });
+        if (selected == candidate.graph.dispatches().end())
+          throw std::runtime_error("Kitani probe needs its M1 Max plan, Q4_K gate/up and shared gates, and SPLASH_M1_KITANI_OPT=1");
+        // Route grouping uses atomics. Compare intermediate rows by their input / expert
+        // route ID rather than by the transient order in which Metal grouped them.
+        const auto snapshot = [&](const Layers &run) {
+          std::vector<uint16_t> result;
+          for (const MoeBuffers &buf : run.buffers) {
+            const uint16_t *out = static_cast<const uint16_t *>(buf.output.contents());
+            result.insert(result.end(), out, out + rows * H);
+            const auto *ids = static_cast<const uint32_t *>(buf.scratch.groupedRoutes.contents());
+            const auto *inter = static_cast<const uint16_t *>(buf.scratch.expertIntermediate.contents());
+            const size_t start = result.size(), count = rows * shape.routesPerToken();
+            result.resize(start + count * I);
+            for (size_t at = 0; at < count; ++at) {
+              if (ids[at] >= count) throw std::runtime_error("invalid grouped route ID");
+              std::copy_n(inter + at * I, I, result.begin() + start + ids[at] * I);
+            }
+          }
+          return result;
+        };
+        double ref = time(reference);
+        auto expected = snapshot(reference);
+        double observed = time(candidate);
+        auto actual = snapshot(candidate);
+        const size_t differences = std::inner_product(expected.begin(), expected.end(), actual.begin(), size_t{},
+                                                      std::plus<>{}, std::not_equal_to<>{});
+        printf("%2u %-6s %s words=%zu differences=%zu original_ms=%.4f candidate_ms=%.4f\n",
+               rows, routing == Routing::Pooled ? "pooled" : "random", selected->pipelineName.c_str(),
+               expected.size(), differences, ref, observed);
+        if (differences) return 1;
+      }
+    }
+    return 0;
+  }
   if (partitions) {
     const auto partitioned = [&](uint32_t rows, uint8_t gateUp, uint8_t down) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
@@ -552,7 +599,8 @@ int main(int argc, const char *argv[]) {
     const bool tiles = args.size() > 2 && std::string(args[2]) == "tiles";
     const bool int8 = args.size() > 2 && std::string(args[2]) == "int8";
     const bool partitions = args.size() > 2 && std::string(args[2]) == "partitions";
-    if (tiles || int8 || partitions) args.erase(args.begin() + 2);
+    const bool kitaniCheck = args.size() > 2 && std::string(args[2]) == "kitani-check";
+    if (tiles || int8 || partitions || kitaniCheck) args.erase(args.begin() + 2);
     const size_t count = args.size();
     const std::string shapeName = count > 2 ? args[2] : "35b";
     // Or HxIxExK: hidden H, intermediate I, E experts, top K, routed as the 35B's (softmax, a gated shared slice).
@@ -609,7 +657,7 @@ int main(int argc, const char *argv[]) {
     try {
       MetalBackend backend(args[1]);
       return timing(backend, shape, count > 3 ? std::stoul(args[3]) : 20, int8, gateUp, down, shared, tiles,
-                    partitions);
+                    partitions, kitaniCheck);
     } catch (const std::exception &error) {
       std::cerr << "gguf-moe-benchmark: " << error.what() << '\n';
       return 1;

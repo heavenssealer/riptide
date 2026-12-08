@@ -405,13 +405,17 @@ $(ENGINE_BUILD)/%.o: runtime/%.mm
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm
+$(BUILD)/kitani-kernel.inc: dev/tools/kitani_metal_source.py runtime/metal/kernels/shared/moe_gguf_mma.metal $(KERNEL_HEADERS)
 	@mkdir -p $(dir $@)
-	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+	python3 $< --header $@
 
-$(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm
+$(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/kitani-kernel.inc
 	@mkdir -p $(dir $@)
-	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) -I$(BUILD) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/kitani-kernel.inc
+	@mkdir -p $(dir $@)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) -I$(BUILD) $(ENGINE_DEPFLAGS) \
 		-DSPLASH_BACKEND_INSTRUMENTATION=1 -c $< -o $@
 
 $(ENGINE_INSTRUMENTED_ANE_OBJECT): runtime/ane/Program.mm
