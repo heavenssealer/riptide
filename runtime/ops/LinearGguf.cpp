@@ -659,10 +659,17 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    graph.add(kernelInstance(prefix + s.name() + suffix + "_" + epilogue, plan.destination()),
+    // Wide Q6_K LM heads (>= 32768 cols, 512+ TGs) run 4-5% faster with NF=4 (32 cols/sg, 64 threads/TG),
+    // halving Table16F activation & seed reads per weight; smaller grids stay on NF=2 (128 threads/TG).
+    const bool useNf4 = mma() && lanes == 1 && epilogue == 'a' &&
+                        s.formatId == GGUF_FMT_Q6K && plan.destination() == FloatOutput::Float32 &&
+                        s.outputSize >= 32768;
+    const std::string name = useNf4 ? kernelInstance(prefix + s.name() + "_l1_a_nf4", plan.destination())
+                                    : kernelInstance(prefix + s.name() + suffix + "_" + epilogue, plan.destination());
+    graph.add(name,
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
               GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
-              {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+              {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {useNf4 ? 64u : GGUF_REGISTER_THREADS, 1, 1});
   };
   // The fused kernel writes bf16, as the staged tile's: fp32 rows of several
   // tensors run each tensor's own fp32 dispatch.

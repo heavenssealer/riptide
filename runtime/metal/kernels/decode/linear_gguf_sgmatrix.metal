@@ -1124,6 +1124,158 @@ QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
 // writes silu(bf16(v) / 4) directly into Table16F (out) and sums (aux), eliminating 81 dispatches/cycle.
 GGUF_SGF_KERNEL(gguf_decode_sgf_q4k_l1_lt16f, gguf_sg::F32Format<FmtQ4K>::type, 1, EpHyperLow, float)
 GGUF_SGF_KERNEL(gguf_decode_sgf_q6k_l1_lt16f, gguf_sg::F32Format<FmtQ6K>::type, 1, EpHyperLow, float)
+
+// Apple7/8 32-column-per-simdgroup (NF=4, 2 simdgroups = 64 threads/TG = 64 cols/TG) F32 decode:
+// halves Table16F activation & seed/sum reads per weight, eliminates 2x redundant Meta loads (32 lanes = 32 cols),
+// and streams weight chunks on demand without cur[4][2] or a[4][4] register arrays.
+namespace gguf_sg {
+template <class F, class Out>
+inline void decode_nf4_f32(device const float *table, device const float *sums,
+                           device uchar *w0, device uchar *w1, device uchar *meta,
+                           device Out *out, device coherent(device) float *partials,
+                           device atomic_uint *counters, const GgufDecodeParams p,
+                           uint2 tg, uint tid, uint sg, uint lane,
+                           threadgroup Coef<F> *coefs, threadgroup uint *arrival) {
+  typedef Shape<F, true> S;
+  typedef Coef<F> C;
+  constexpr uint NC = 32;
+  constexpr uint NF = 4;
+  constexpr uint FG = 4 / S::CG;
+  const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
+  const uint units = spans / S::UnitSpans;
+  const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint fm = l.fm, fn = l.fn, c = fn / 2;
+  const uint base = tg.x * GGUF_TILE_COLUMNS + sg * NC;
+  const uint plane_tile = base / QUANT_TILE_ROWS, plane_row = base % QUANT_TILE_ROWS;
+  threadgroup C *cu = coefs + sg * NC * S::J;
+
+  const uint first = u0 * S::UnitSpans;
+  const ulong at0 = (ulong(plane_tile) * groups + 2 * first) * QUANT_TILE_ROWS + plane_row + fm;
+  device uchar *p0 = w0 + at0 * F::P0;
+  device uchar *p1 = w1 + at0 * F::P1;
+  device const vec<float, 8> *xt =
+      reinterpret_cast<device const vec<float, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES);
+  device const float *seeds = sums + ulong(first) * GGUF_TABLE16_SPAN_SEEDS;
+  device const float *s32 = sums + table16_sums32_offset(K) + ulong(first) * GGUF_TABLE16_SPAN_SUMS;
+
+  float2 acc[NF];
+#pragma unroll
+  for (uint nf = 0; nf < NF; ++nf) acc[nf] = float2(0.0f);
+
+  const uint meta_units = groups / F::MetaGroups;
+  const uint col = plane_row + lane;
+  for (uint u = u0; u < u1; ++u) {
+    CoefSource<F> single_src;
+    single_src.meta =
+        F::loadMeta(meta + ((ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint j = 0; j < S::J; ++j) {
+      C k = coefficient<F, true>(single_src, u, j);
+      if constexpr (CenteredChunk<F>::value)
+        k = 16777216.0f * k;
+      cu[j * NC + lane] = k;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint us = 0; us < S::UnitSpans; ++us) {
+#pragma unroll
+      for (uint q = 0; q < 2; ++q) {
+        const vec<float, 8> bq = xt[(8 * q + fm) * 4 + c];
+        float2 b[4];
+#pragma unroll
+        for (uint f = 0; f < 4; ++f) b[f] = reinterpret_cast<thread const float2 *>(&bq)[f];
+        float2 sum = float2(0.0f);
+        if constexpr (S::HasMin) sum = *(device const float2 *)(s32 + q * 8 + fn);
+        float2 seed[S::CG];
+        if constexpr (CenteredChunk<F>::value) {
+#pragma unroll
+          for (uint h = 0; h < S::CG; ++h)
+            seed[h] = *(device const float2 *)(seeds + (2 * q + h) * 8 + fn) * (0.2f / 16777216.0f);
+        } else {
+#pragma unroll
+          for (uint h = 0; h < S::CG; ++h) seed[h] = float2(0.0f);
+        }
+        const ulong q_off0 = ulong(q) * QUANT_TILE_ROWS * F::P0;
+        const ulong q_off1 = ulong(q) * QUANT_TILE_ROWS * F::P1;
+#pragma unroll
+        for (uint nf = 0; nf < NF; ++nf) {
+          const typename F::Chunk ch = F::loadChunk(p0 + q_off0 + ulong(nf * 8) * F::P0,
+                                                    p1 + q_off1 + ulong(nf * 8) * F::P1, c);
+#pragma unroll
+          for (uint h = 0; h < S::CG; ++h) {
+            const C cs = cu[((us * 2 + q) * S::CG + h) * NC + nf * 8 + fm];
+            float2 dot = seed[h];
+#pragma unroll
+            for (uint f = h * FG; f < (h + 1) * FG; ++f) {
+              half2 a;
+              if constexpr (NibbleSubnormalChunk<F>::value) a = nibble_subnormal(ch, f);
+              else a = CenteredChunk<F>::subnormalOperand(ch, f);
+              sgmatrix::mma_mixed(dot, a, b[f]);
+            }
+            if constexpr (S::HasMin) {
+              acc[nf] = fma(dot, cs.x, acc[nf]);
+              acc[nf] = fma(sum, cs.y, acc[nf]);
+            } else {
+              acc[nf] = fma(dot, float(cs), acc[nf]);
+            }
+          }
+        }
+      }
+      p0 += 2 * QUANT_TILE_ROWS * F::P0;
+      p1 += 2 * QUANT_TILE_ROWS * F::P1;
+      xt += GGUF_TABLE16_SPAN_VALUES / 8;
+      seeds += GGUF_TABLE16_SPAN_SEEDS;
+      s32 += GGUF_TABLE16_SPAN_SUMS;
+    }
+  }
+  if (splits > 1) {
+    const uint stride = p.out_stride;
+    device atomic_uint *counter = counters + (p.out_offset + tg.x * GGUF_TILE_COLUMNS) / GGUF_TILE_COLUMNS;
+#pragma unroll
+    for (uint nf = 0; nf < NF; ++nf) {
+      device coherent(device) float *slot =
+          partials + (ulong(tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+      slot[0] = acc[nf].x;
+      slot[stride] = acc[nf].y;
+    }
+    if (!split_arrive_last(counter, splits, tid, arrival)) return;
+#pragma unroll
+    for (uint nf = 0; nf < NF; ++nf)
+      acc[nf] = split_sum(acc[nf], tg.y, splits, [&](uint s) {
+        device coherent(device) float *slot =
+            partials + (ulong(s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+        return float2(slot[0], slot[stride]);
+      });
+    split_release(counter, tid);
+  }
+#pragma unroll
+  for (uint nf = 0; nf < NF; ++nf) {
+    const uint column = p.out_offset + base + nf * 8 + fm;
+    out[ulong(fn) * p.out_stride + column] = Out(acc[nf].x);
+    out[ulong(fn + 1) * p.out_stride + column] = Out(acc[nf].y);
+  }
+}
+} // namespace gguf_sg
+
+#define GGUF_SGF_NF4_KERNEL(Name, F, Out)                                                                       \
+  kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],             \
+                   device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]],                              \
+                   device uchar *meta [[buffer(4)]], device Out *out [[buffer(5)]],                             \
+                   device coherent(device) float *partials [[buffer(6)]],                                       \
+                   device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],          \
+                   constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],       \
+                   uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],        \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                   \
+    (void)aux;                                                                                                  \
+    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
+    threadgroup uint arrival;                                                                                   \
+    gguf_sg::decode_nf4_f32<F, Out>(table, sums, w0, w1, meta, out, partials, counters, p, tg, tid, sg, lane,   \
+                                    coefs, &arrival);                                                           \
+  }
+GGUF_SGF_NF4_KERNEL(gguf_decode_sgf_q6k_l1_a_nf4_f32, gguf_sg::F32Format<FmtQ6K>::type, float)
+#undef GGUF_SGF_NF4_KERNEL
 #undef GGUF_SGF_FORMAT
 #undef GGUF_SGF_LANES
 #undef GGUF_SGF_EPILOGUES
