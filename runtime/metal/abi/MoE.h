@@ -151,6 +151,14 @@ struct MoeGroupParams {
 static_assert(sizeof(MoeGroupParams) == 32,
               "MoE grouping parameters are 32 bytes on both sides");
 
+struct MoeGroupSpecParams {
+  MoeGroupParams group;
+  uint32_t spec_budget;
+};
+
+static_assert(sizeof(MoeGroupSpecParams) == 36,
+              "MoE spec grouping parameters are 36 bytes on both sides");
+
 // The most rows of a narrow step (a verify block, ops::MoePlan::narrow),
 // whose gate/up pass reads its rows in place (MoeGgufGateUpParams): the rows
 // its matmul is compiled for, of which a GPU's narrow steps take

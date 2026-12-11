@@ -382,6 +382,20 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
                                            scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
                                            scratch.expertSlots};
   if (lanes) grouping.push_back(buffers.laneRows);
+  static const uint32_t specBudget = [] {
+    if (const char *env = std::getenv("SPLASH_MOE_SPEC_BUDGET")) {
+      const int v = std::atoi(env);
+      return v > 0 ? static_cast<uint32_t>(v) : 0u;
+    }
+    return 0u;
+  }();
+  if (specBudget && lanes && rows <= MOE_NARROW_ROWS && shape.sharedSlices == 1 &&
+      shape.routerWidth() == SPLASH_MOE_EXPERT_SLOTS) {
+    grouping.push_back(scratch.routingWeights);
+    graph.add("moe_group_routes_verified_spec", std::move(grouping), MoeGroupSpecParams{group, specBudget},
+              {1, 1, 1}, {shape.routerWidth(), 1, 1});
+    return;
+  }
   graph.add(routingKernel(lanes ? "moe_group_routes_verified" : "moe_group_routes", shape,
                           &CompiledMoeRouting::slicesSuffix),
             std::move(grouping), group, {1, 1, 1}, {shape.routerWidth(), 1, 1});

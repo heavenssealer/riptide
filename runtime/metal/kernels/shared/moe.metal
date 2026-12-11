@@ -411,6 +411,176 @@ MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s0, SPLASH_MOE_EXPERT_
 #undef MOE_GROUP_ROUTES_ENTRY
 #undef MOE_GROUP_ROUTES_BODY
 
+// Anchor-Exact MoE-Spec verified grouping (256 slots, 1 shared slice):
+// Preserves 100% of anchor-row routed experts (exact first-token distribution),
+// caps total unique routed experts across speculative rows to spec_budget by
+// (is_anchor, route_count, weight_sum), and renormalizes surviving speculative
+// routing weights. Dispatched only when SPLASH_MOE_SPEC_BUDGET > 0.
+kernel void moe_group_routes_verified_spec(
+    device const uint *selected [[buffer(0)]],
+    device MoeTileDescriptor *tiles [[buffer(1)]],
+    device MoeTileCount *tile_count [[buffer(2)]],
+    device uint *grouped_routes [[buffer(3)]],
+    device uint *route_rows [[buffer(4)]],
+    device const uint *slots [[buffer(5)]],
+    device uint *expert_slots [[buffer(6)]],
+    device const SplashLaneRows *lane_rows [[buffer(7)]],
+    device float *routing_weights [[buffer(8)]],
+    constant MoeGroupSpecParams &sp [[buffer(9)]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Slots = SPLASH_MOE_EXPERT_SLOTS;
+  constexpr uint Shared = 1u;
+  constant MoeGroupParams &params = sp.group;
+  const uint routes_per_row = params.top_k + Shared;
+  const uint routes = params.rows * routes_per_row;
+
+  threadgroup atomic_uint counts[Slots];
+  threadgroup atomic_uint cursors[Slots];
+  threadgroup uint first_rows[Slots];
+  threadgroup uint4 simd_totals[Slots / 32u];
+  threadgroup atomic_uint weight_fp[Slots];
+  threadgroup uchar anchor_expert[Slots];
+  threadgroup uint rank_keys[Slots];
+  threadgroup uchar expert_kept[Slots];
+  threadgroup uchar row_state[MOE_NARROW_ROWS];
+
+  uint slot = 0;
+  if (params.streamed && thread_index < params.experts) {
+    slot = slots[thread_index];
+    expert_slots[thread_index] = slot;
+  }
+  first_rows[thread_index] = slot & MOE_SLOT_ABSENT;
+  atomic_store_explicit(&counts[thread_index], 0u, memory_order_relaxed);
+  atomic_store_explicit(&cursors[thread_index], 0u, memory_order_relaxed);
+  atomic_store_explicit(&weight_fp[thread_index], 0u, memory_order_relaxed);
+  anchor_expert[thread_index] = 0u;
+  if (thread_index < params.rows && thread_index < MOE_NARROW_ROWS) {
+    uchar st = 0u;
+    for (uint lane = 0; lane < params.lanes; ++lane) {
+      const SplashLaneRows lr = lane_rows[lane];
+      if (thread_index - lr.first < lr.rows) {
+        st = 1u;
+        if (thread_index == lr.first) st |= 2u;
+        break;
+      }
+    }
+    row_state[thread_index] = st;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint route = thread_index; route < routes; route += Slots) {
+    if (moe_shared_slice(route % routes_per_row, params.top_k) < Shared) continue;
+    const uint row = route / routes_per_row;
+    const uchar st = row < MOE_NARROW_ROWS ? row_state[row] : 0u;
+    if (!(st & 1u)) continue;
+    const uint e = selected[route];
+    atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+    if (st & 2u) anchor_expert[e] = 1u;
+    const float w = routing_weights[route];
+    atomic_fetch_add_explicit(&weight_fp[e], uint(clamp(w, 0.0f, 1.0f) * 65535.0f), memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint count = atomic_load_explicit(&counts[thread_index], memory_order_relaxed);
+  const bool is_anchor = anchor_expert[thread_index] != 0u;
+  const uint wsum = min(atomic_load_explicit(&weight_fp[thread_index], memory_order_relaxed), 0x3FFFFFu);
+  const uint key = count ? ((is_anchor ? 0x80000000u : 0u) | (min(count, 511u) << 22u) | wsum) : 0u;
+  rank_keys[thread_index] = key;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  bool keep = (count > 0u);
+  if (keep && !is_anchor) {
+    uint better = 0u;
+    for (uint j = 0; j < Slots; ++j) {
+      const uint oj = rank_keys[j];
+      better += uint(oj > key || (oj == key && j < thread_index));
+    }
+    keep = better < sp.spec_budget;
+  }
+  expert_kept[thread_index] = keep ? 1u : 0u;
+  if (!keep) count = 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Renormalize surviving routed weights on speculative rows that dropped an expert.
+  for (uint row = simd_group; row < params.rows && row < MOE_NARROW_ROWS; row += 8u) {
+    const uchar st = row_state[row];
+    if ((st & 1u) && !(st & 2u)) {
+      const ulong base = ulong(row) * routes_per_row;
+      const bool in_k = simd_lane < params.top_k;
+      const uint e = in_k ? selected[base + simd_lane] : 0u;
+      const float w = (in_k && expert_kept[e]) ? routing_weights[base + simd_lane] : 0.0f;
+      const float kept_sum = simd_sum(w);
+      if (in_k && kept_sum > 1e-6f && kept_sum < 0.9999f)
+        routing_weights[base + simd_lane] = w / kept_sum;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint expert_tiles = (count + params.tile_rows - 1u) / params.tile_rows;
+  const bool absent = first_rows[thread_index] != 0u;
+  const uint4 own = absent ? uint4(0, expert_tiles, 0, count) : uint4(expert_tiles, 0, count, 0);
+  uint4 prefix = simd_prefix_exclusive_sum(own);
+  if (simd_lane == 31u) simd_totals[simd_group] = prefix + own;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint4 total = 0;
+  for (uint g = 0; g < Slots / 32u; ++g) {
+    if (g < simd_group) prefix += simd_totals[g];
+    total += simd_totals[g];
+  }
+  const uint shared_tiles = (params.rows + params.tile_rows - 1u) / params.tile_rows;
+  const uint resident = total.x + Shared * shared_tiles;
+  const uint shared_first_row = total.z;
+  const uint shared_tile_count = Shared * shared_tiles;
+  const uint tile_offset = absent ? resident + prefix.y : shared_tile_count + prefix.x;
+  const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
+  first_rows[thread_index] = first_row;
+  for (uint tile = 0; tile < expert_tiles; ++tile) {
+    tiles[tile_offset + tile] = MoeTileDescriptor{
+        thread_index, min(params.tile_rows, count - tile * params.tile_rows),
+        first_row + tile * params.tile_rows};
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint route = thread_index; route < routes; route += Slots) {
+    if (moe_shared_slice(route % routes_per_row, params.top_k) < Shared) continue;
+    const uint row = route / routes_per_row;
+    const uchar st = row < MOE_NARROW_ROWS ? row_state[row] : 0u;
+    if (!(st & 1u)) {
+      route_rows[route] = ~0u;
+      continue;
+    }
+    const uint expert = selected[route];
+    if (!expert_kept[expert]) {
+      route_rows[route] = ~0u;
+      continue;
+    }
+    const uint grouped = first_rows[expert] +
+                         atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
+    grouped_routes[grouped] = route;
+    route_rows[route] = grouped;
+  }
+  for (uint tile = thread_index; tile < shared_tiles; tile += Slots) {
+    tiles[tile] = MoeTileDescriptor{
+        params.experts, min(params.tile_rows, params.rows - tile * params.tile_rows),
+        shared_first_row + tile * params.tile_rows};
+  }
+  for (uint row = thread_index; row < params.rows; row += Slots) {
+    const uint route = row * routes_per_row + params.top_k;
+    const uint grouped = shared_first_row + row;
+    grouped_routes[grouped] = route;
+    route_rows[route] = grouped;
+  }
+  if (thread_index == 0u) {
+    const uint live = resident + total.y;
+    *tile_count = MoeTileCount{live, resident,
+                               {params.gate_up_columns, live, 1}, {params.down_columns, live, 1},
+                               {params.gate_up_columns, resident, 1}, {params.down_columns, resident, 1},
+                               {params.gate_up_columns, total.y, 1}, {params.down_columns, total.y, 1}};
+  }
+}
+
 // Copies each grouped row's input so every expert tile is a dense matrix of
 // its live rows. Threadgroup (tile, part) copies the part's 256 columns of
 // the tile's rows, eight rows at once, each thread eight columns (16 bytes,
