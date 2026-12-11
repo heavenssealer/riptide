@@ -301,10 +301,12 @@ inline void moe_group_routes_phase(
   const uint shared_tiles =
       (params.rows + params.tile_rows - 1) / params.tile_rows;
   const uint resident = total.x + Shared * shared_tiles;
-  // The shared slices' rows follow the resident experts', and the absent
-  // experts' theirs.
+  // The shared slices' tiles come first within the resident range so heavy 8-row
+  // shared-expert tiles launch immediately instead of stalling the dispatch tail;
+  // their grouped rows still follow the resident experts' as before.
   const uint shared_first_row = total.z;
-  const uint tile_offset = absent ? resident + prefix.y : prefix.x;
+  const uint shared_tile_count = Shared * shared_tiles;
+  const uint tile_offset = absent ? resident + prefix.y : shared_tile_count + prefix.x;
   const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
   first_rows[thread_index] = first_row;
   for (uint tile = 0; tile < expert_tiles; ++tile) {
@@ -330,7 +332,7 @@ inline void moe_group_routes_phase(
   // Slice s's tiles and grouped rows follow slice s - 1's.
   for (uint tile = thread_index; tile < shared_tiles; tile += Slots) {
     for (uint slice = 0; slice < Shared; ++slice)
-      tiles[total.x + slice * shared_tiles + tile] = MoeTileDescriptor{
+      tiles[slice * shared_tiles + tile] = MoeTileDescriptor{
           params.experts + slice,
           min(params.tile_rows, params.rows - tile * params.tile_rows),
           shared_first_row + slice * params.rows + tile * params.tile_rows};

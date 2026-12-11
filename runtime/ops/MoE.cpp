@@ -204,13 +204,21 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
-  graph.add(kernel(downPartitions) + "_down" + slices,
+  const bool kitaniDownQ4K = kitani && mma && plan.tileRows() == 8 && downPartitions == 1 &&
+                             down.routed.formatId == GGUF_FMT_Q4K && down.shared.formatId == GGUF_FMT_Q4K;
+  const bool kitaniDownQ6K = kitani && mma && plan.tileRows() == 8 && downPartitions == 1 &&
+                             down.routed.formatId == GGUF_FMT_Q6K && down.shared.formatId == GGUF_FMT_Q6K;
+  const std::string downKernel = kitaniDownQ4K ? "kitani_down_q4k_m8"
+                               : kitaniDownQ6K ? "kitani_down_q6k_m8"
+                                               : kernel(downPartitions) + "_down" + slices;
+  graph.add(downKernel,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
             MoeGgufExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
                                 floorSlots, chunkSlots, range},
             {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
+  if (!kitaniDownQ4K && !kitaniDownQ6K)
+    graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
   graph.addresses(weights.chunks.planes());
 }
 
