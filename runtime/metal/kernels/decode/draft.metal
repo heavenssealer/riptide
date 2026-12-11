@@ -3,6 +3,7 @@
 #include "metal/kernels/common/draft_context_window.h"
 #include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/rms_inverse.h"
+#include "metal/kernels/common/sgmatrix.h"
 
 inline void draft_conv_phase(device const bfloat *input,
                              device const bfloat *dynamic,
@@ -217,6 +218,62 @@ kernel void draft_context_window_commit(
 // online softmax over its tiles, the last split adds the eight current rows,
 // and the unnormalized fp32 accumulator with its row maxima and sums lands in
 // `partial` for the fixed-order reduce.
+namespace draft_sgf {
+using sgmatrix::Lane;
+using sgmatrix::lane_map;
+using sgmatrix::te;
+
+__attribute__((always_inline)) inline void mma(thread float2 &c, float2 a, float2 b) {
+  simdgroup_float8x8 A, B, C, D;
+  te(A) = a;
+  te(B) = b;
+  te(C) = c;
+  simdgroup_multiply_accumulate(D, A, B, C);
+  c = te(D);
+}
+
+__attribute__((always_inline)) inline float2 bfloat_pair(uint p) {
+  return float2(as_type<float>(p << 16), as_type<float>(p & 0xFFFF0000u));
+}
+
+__attribute__((always_inline)) inline float2 bfloat_halves(uint a, uint b, bool high) {
+  return high ? float2(as_type<float>(a & 0xFFFF0000u), as_type<float>(b & 0xFFFF0000u))
+              : float2(as_type<float>(a << 16), as_type<float>(b << 16));
+}
+
+inline uint page_token(uint k, uint s) {
+  return 8 * (k >> 1) + 4 * (s >> 1) + (s & 1) + 2 * (k & 1);
+}
+
+inline uint block_dimension(uint k, uint t) {
+  return 16 * (k >> 1) + 4 * (t >> 1) + (t & 1) + 2 * (k & 1);
+}
+
+struct KeyRun {
+  uint4 low, high;
+  void load(device const bfloat *keys) {
+    low = reinterpret_cast<device const uint4 *>(keys)[0];
+    high = reinterpret_cast<device const uint4 *>(keys)[1];
+  }
+  float2 step(uint t) const {
+    const uint4 words = t < 4 ? low : high;
+    const uint j = 2 * ((t >> 1) & 1);
+    return bfloat_halves(words[j], words[j + 1], t & 1);
+  }
+};
+
+struct ValueRun {
+  uint4 words;
+  void load(device const bfloat *values) {
+    words = *reinterpret_cast<device const uint4 *>(values);
+  }
+  float2 step(uint s) const {
+    return s < 2 ? bfloat_halves(words.x, words.y, s & 1)
+                 : bfloat_halves(words.z, words.w, s & 1);
+  }
+};
+} // namespace draft_sgf
+
 template <bool Causal, ushort N>
 inline void draft_attention_split_phase(
     device bfloat *queries, device bfloat *keys, device bfloat *values,
@@ -246,6 +303,186 @@ inline void draft_attention_split_phase(
   if (split >= live_tiles && split + 1 != splits) {
     if (thread_index < M)
       partial[M * D + thread_index] = -INFINITY;
+    return;
+  }
+
+  // Apple7/8 (K64) register-matrix path: 4 simdgroups each own 8 query rows
+  // and run QK + online softmax + PV entirely in registers without barriers.
+  if constexpr (N == 64) {
+    static_assert(M == 32 && D == 128 && Rows == 8,
+                  "draft SGF path assumes M=32, D=128, Rows=8");
+    if (simd_group >= 4)
+      return;
+    const draft_sgf::Lane l = draft_sgf::lane_map(lane);
+    const uint fm = l.fm, fn = l.fn;
+    const uint row = simd_group * 8 + fn;
+    const uint2 query_position(cache_length + fn, cache_length + fn + 1);
+    const uint2 row_start(
+        query_position.x >= Window - 1 ? query_position.x - (Window - 1) : 0,
+        query_position.y >= Window - 1 ? query_position.y - (Window - 1) : 0);
+    const uint2 hidden_prefix = row_start - common_start;
+
+    constexpr uint kQueryWords = 32 * (D / 8);
+    threadgroup uint *q_stage =
+        reinterpret_cast<threadgroup uint *>(score_storage) +
+        simd_group * kQueryWords;
+    {
+      device const ushort *q0 =
+          reinterpret_cast<device const ushort *>(queries) + row * D;
+      device const ushort *q1 = q0 + D;
+#pragma unroll
+      for (uint b = 0; b < D / 64; ++b)
+#pragma unroll
+        for (uint t = 0; t < 8; ++t) {
+          const uint d = 64 * b + draft_sgf::block_dimension(fm, t);
+          q_stage[(b * 8 + t) * 32 + lane] = uint(q0[d]) | (uint(q1[d]) << 16);
+        }
+    }
+
+    float2 output[D / 8];
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d)
+      output[d] = float2(0.0f);
+    float2 rmax(-INFINITY), rsum(0.0f);
+
+    for (uint tile = split; tile < live_tiles; tile += splits) {
+      const uint slot = (tile < wrapped ? tile : resume + tile - wrapped) * N;
+      for (uint sub = 0; sub < 2; ++sub) {
+        const uint sub_slot = slot + sub * 32;
+        float2 scores[4] = {float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f)};
+#pragma unroll
+        for (uint b = 0; b < D / 64; ++b)
+#pragma unroll
+          for (uint s = 0; s < 4; ++s) {
+            draft_sgf::KeyRun run;
+            run.load(keys + (sub_slot + draft_sgf::page_token(fm, s)) * D +
+                     64 * b + 8 * fn);
+#pragma unroll
+            for (uint t = 0; t < 8; ++t)
+              draft_sgf::mma(
+                  scores[s], run.step(t),
+                  draft_sgf::bfloat_pair(q_stage[(b * 8 + t) * 32 + lane]));
+          }
+
+        bool2 valid[4];
+        float2 local_max(-INFINITY);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+          const uint key = sub_slot + draft_sgf::page_token(fm, s);
+          const uint logical_key = key >= physical_start
+                                       ? key - physical_start
+                                       : key + Window - physical_start;
+          valid[s] = bool2(logical_key < old_count && logical_key >= hidden_prefix.x,
+                           logical_key < old_count && logical_key >= hidden_prefix.y);
+          const float2 sc = scores[s] * 0.08838834765f;
+          scores[s] = float2(valid[s].x ? sc.x : -INFINITY,
+                             valid[s].y ? sc.y : -INFINITY);
+          local_max = max(local_max, scores[s]);
+        }
+        local_max = max(local_max, simd_shuffle_xor(local_max, 2));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 4));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 16));
+        const float2 next_max = max(rmax, local_max);
+        float2 prob[4];
+        float2 local_sum(0.0f);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+          prob[s] = float2(valid[s].x ? fast::exp(scores[s].x - next_max.x) : 0.0f,
+                           valid[s].y ? fast::exp(scores[s].y - next_max.y) : 0.0f);
+          local_sum += prob[s];
+        }
+        local_sum += simd_shuffle_xor(local_sum, 2);
+        local_sum += simd_shuffle_xor(local_sum, 4);
+        local_sum += simd_shuffle_xor(local_sum, 16);
+        const float2 scale(
+            next_max.x == -INFINITY || next_max.x == rmax.x
+                ? 1.0f : fast::exp(rmax.x - next_max.x),
+            next_max.y == -INFINITY || next_max.y == rmax.y
+                ? 1.0f : fast::exp(rmax.y - next_max.y));
+        rsum = rsum * scale + local_sum;
+        rmax = next_max;
+        if (simd_any(scale.x != 1.0f || scale.y != 1.0f)) {
+#pragma unroll
+          for (uint d = 0; d < D / 8; ++d)
+            output[d] *= scale;
+        }
+
+        device const bfloat *value_row =
+            values + fm * value_stride + sub_slot + 4 * fn;
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d) {
+          draft_sgf::ValueRun run;
+          run.load(value_row + d * 8 * value_stride);
+          draft_sgf::mma(output[d], run.step(0), prob[0]);
+          draft_sgf::mma(output[d], run.step(1), prob[1]);
+          draft_sgf::mma(output[d], run.step(2), prob[2]);
+          draft_sgf::mma(output[d], run.step(3), prob[3]);
+        }
+      }
+    }
+
+    if (split + 1 == splits) {
+      float2 curr_scores(0.0f);
+#pragma unroll
+      for (uint b = 0; b < D / 64; ++b) {
+        draft_sgf::KeyRun run;
+        run.load(query_keys + fm * D + 64 * b + 8 * fn);
+#pragma unroll
+        for (uint t = 0; t < 8; ++t)
+          draft_sgf::mma(
+              curr_scores, run.step(t),
+              draft_sgf::bfloat_pair(q_stage[(b * 8 + t) * 32 + lane]));
+      }
+      const bool2 visible(!Causal || fm <= fn, !Causal || fm <= fn + 1);
+      const float2 sc = curr_scores * 0.08838834765f;
+      curr_scores = float2(visible.x ? sc.x : -INFINITY,
+                           visible.y ? sc.y : -INFINITY);
+      float2 tile_max = curr_scores;
+      tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
+      tile_max = max(tile_max, simd_shuffle_xor(tile_max, 4));
+      tile_max = max(tile_max, simd_shuffle_xor(tile_max, 16));
+      const float2 next_max = max(rmax, tile_max);
+      const float2 prob(
+          visible.x ? fast::exp(curr_scores.x - next_max.x) : 0.0f,
+          visible.y ? fast::exp(curr_scores.y - next_max.y) : 0.0f);
+      float2 tile_sum = prob;
+      tile_sum += simd_shuffle_xor(tile_sum, 2);
+      tile_sum += simd_shuffle_xor(tile_sum, 4);
+      tile_sum += simd_shuffle_xor(tile_sum, 16);
+      const float2 scale(
+          next_max.x == -INFINITY || next_max.x == rmax.x
+              ? 1.0f : fast::exp(rmax.x - next_max.x),
+          next_max.y == -INFINITY || next_max.y == rmax.y
+              ? 1.0f : fast::exp(rmax.y - next_max.y));
+      rsum = rsum * scale + tile_sum;
+      rmax = next_max;
+      if (simd_any(scale.x != 1.0f || scale.y != 1.0f)) {
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d)
+          output[d] *= scale;
+      }
+
+      device const uint *qv_row =
+          reinterpret_cast<device const uint *>(query_values + fm * Rows + fn);
+#pragma unroll
+      for (uint d = 0; d < D / 8; ++d) {
+        draft_sgf::mma(output[d],
+                       draft_sgf::bfloat_pair(qv_row[d * (8 * Rows / 2)]),
+                       prob);
+      }
+    }
+
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d) {
+      partial[row * D + 8 * d + fm] = output[d].x;
+      partial[(row + 1) * D + 8 * d + fm] = output[d].y;
+    }
+    if (fm == 0) {
+      partial[M * D + row] = rmax.x;
+      partial[M * D + row + 1] = rmax.y;
+      partial[M * D + M + row] = rsum.x;
+      partial[M * D + M + row + 1] = rsum.y;
+    }
     return;
   }
   auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
@@ -480,15 +717,17 @@ inline void draft_attention_reduce_phase(device const float *partials,
   constexpr uint M = SPLASH_DRAFT_ATTENTION_ROWS, D = SPLASH_DRAFT_HEAD_DIMENSION,
                  Rows = SPLASH_DRAFT_QUERY_ROWS, Stride = M * D + 2 * M;
   constexpr uint Chunk = D / 8;
+  constexpr uint Chunk4 = Chunk / 4;
   uint row = thread_index / 8;
   uint dim = (thread_index % 8) * Chunk;
   float maximum = -INFINITY;
   for (uint split = 0; split < splits; ++split)
     maximum = max(maximum, partials[split * Stride + M * D + row]);
   float total = 0.0f;
-  float accumulated[Chunk];
-  for (uint i = 0; i < Chunk; ++i)
-    accumulated[i] = 0.0f;
+  float4 accumulated[Chunk4];
+#pragma unroll
+  for (uint i = 0; i < Chunk4; ++i)
+    accumulated[i] = float4(0.0f);
   for (uint split = 0; split < splits; ++split) {
     device const float *partial = partials + split * Stride;
     float split_max = partial[M * D + row];
@@ -498,15 +737,20 @@ inline void draft_attention_reduce_phase(device const float *partials,
       continue;
     float scale = fast::exp(split_max - maximum);
     total += scale * partial[M * D + M + row];
-    for (uint i = 0; i < Chunk; ++i)
-      accumulated[i] += scale * partial[row * D + dim + i];
+    device const float4 *p4 =
+        reinterpret_cast<device const float4 *>(partial + row * D + dim);
+#pragma unroll
+    for (uint i = 0; i < Chunk4; ++i)
+      accumulated[i] += scale * p4[i];
   }
   uint proposal_row = row % Rows;
   uint query_head = query_group * (M / Rows) + row / Rows;
-  device bfloat *destination =
-      output + (proposal_row * QHeads + query_head) * D + dim;
-  for (uint i = 0; i < Chunk; ++i)
-    destination[i] = bfloat(accumulated[i] / total);
+  device bfloat4 *destination = reinterpret_cast<device bfloat4 *>(
+      output + (proposal_row * QHeads + query_head) * D + dim);
+  const float inv_total = 1.0f / total;
+#pragma unroll
+  for (uint i = 0; i < Chunk4; ++i)
+    destination[i] = bfloat4(accumulated[i] * inv_total);
 }
 
 kernel void draft_conv(device const bfloat *input [[buffer(0)]],

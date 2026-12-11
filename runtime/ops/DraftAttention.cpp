@@ -241,9 +241,11 @@ void DraftAttention::addDecode(
   bindings.push_back(buffers.queryKeys);
   bindings.push_back(buffers.queryValues);
   // A grid of the query groups, each four query heads of one KV head.
+  // Apple7/8's K64 register-matrix split runs four 32-lane simdgroups (128 threads).
   const uint32_t groups = draft_query_groups(shape.queryHeads);
+  const uint32_t splitThreads = plan.tile() == DraftAttentionTile::K64 ? 128u : kThreads;
   graph.add(plan.splitPipeline(), std::move(bindings), params,
-            {groups, lanes, plan.splits()});
+            {groups, lanes, plan.splits()}, {splitThreads, 1, 1});
   graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries}, params,
             {groups, lanes, 1});
 }

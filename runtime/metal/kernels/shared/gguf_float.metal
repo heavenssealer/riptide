@@ -133,6 +133,35 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
     b[0] = Eight<W>::load(w0, run * 8, run < runs);
     b[1] = Eight<W>::load(w1, run * 8, run < runs);
   };
+  if (live <= 8) {
+    float2 acc0 = float2(0), acc1 = float2(0);
+    Eight<W> next[2];
+    load(first, next);
+    const uint row = l.fm;
+    const bool row_live = row < live;
+    device const uchar *x = reinterpret_cast<device const uchar *>(input + ulong(row0 + row) * K);
+    for (uint step = first; step < last; ++step) {
+      const auto b0 = next[0].values(), b1 = next[1].values();
+      if (step + 1 < last) load(step + 1, next);
+      const uint run = step * 8 + l.fn;
+      const Eight<bfloat> a0 = Eight<bfloat>::load(x, run * 8, row_live && run < runs);
+      const Eight<bfloat> a1 = Eight<bfloat>::load(x, run * 8 + 8, row_live && run + 1 < runs);
+#pragma unroll
+      for (uint j = 0; j < 8; ++j) {
+        if (j & 1) sgmatrix::mma_acc<float>(acc1, float2(a0[j], a1[j]), float2(b0[j], b1[j]));
+        else       sgmatrix::mma_acc<float>(acc0, float2(a0[j], a1[j]), float2(b0[j], b1[j]));
+      }
+    }
+    parts[sg * 32 + lane] = acc0 + acc1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0 || !row_live) return;
+    float2 total = float2(0);
+    for (uint s = 0; s < kSplits; ++s) total += parts[s * 32 + lane];
+    device T *out = projection.output + ulong(row0 + row) * projection.out_stride + projection.out_offset + column;
+    out[0] = T(total.x);
+    out[1] = T(total.y);
+    return;
+  }
   float2 acc[kFragments][2];
 #pragma unroll
   for (uint f = 0; f < kFragments; ++f) acc[f][0] = acc[f][1] = float2(0);

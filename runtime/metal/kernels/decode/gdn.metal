@@ -275,24 +275,28 @@ inline void gdn_fold_rows(thread float (&state)[RowsInFlight][4],
   for (uint token = 0; token < rows; ++token) {
     const float d = pending.decay[token];
     const float b = float(pending.beta[token]);
-    threadgroup const bfloat *key =
-        pending.keys + token * HeadDim + lane * 4;
+    const float4 kv = float4(*reinterpret_cast<threadgroup const bfloat4 *>(
+        pending.keys + token * HeadDim + lane * 4));
     float memory[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r) {
-      memory[r] = 0.0f;
-      for (uint i = 0; i < 4; ++i) {
-        state[r][i] *= d;
-        memory[r] += state[r][i] * float(key[i]);
-      }
-      memory[r] = simd_sum(memory[r]);
+      float4 sv = float4(state[r][0], state[r][1], state[r][2], state[r][3]) * d;
+      state[r][0] = sv.x; state[r][1] = sv.y; state[r][2] = sv.z; state[r][3] = sv.w;
+      float m = 0.0f;
+      m += sv.x * kv.x;
+      m += sv.y * kv.y;
+      m += sv.z * kv.z;
+      m += sv.w * kv.w;
+      memory[r] = simd_sum(m);
     }
     for (uint r = 0; r < RowsInFlight; ++r) {
       const float delta =
           (float(pending.values[token * HeadDim + value_dim[r]]) -
            memory[r]) *
           b;
-      for (uint i = 0; i < 4; ++i)
-        state[r][i] += float(key[i]) * delta;
+      state[r][0] += kv.x * delta;
+      state[r][1] += kv.y * delta;
+      state[r][2] += kv.z * delta;
+      state[r][3] += kv.w * delta;
     }
   }
 }
@@ -323,10 +327,27 @@ inline void gdn_decode_scan(device const State *state_in,
   };
   threadgroup const float *transformed =
       reinterpret_cast<threadgroup const float *>(shared.queries);
+  const auto load_state = [&](uint batch, uint r, thread float (&dst)[4]) {
+    const ulong off = base(batch, r);
+    if constexpr (is_same_v<State, float>) {
+      const float4 v = *reinterpret_cast<device const float4 *>(state_in + off);
+      dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+    } else {
+      const float4 v = float4(*reinterpret_cast<device const bfloat4 *>(state_in + off));
+      dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+    }
+  };
+  const auto store_state = [&](uint batch, uint r, thread const float (&src)[4]) {
+    const ulong off = base(batch, r);
+    if constexpr (is_same_v<State, float>) {
+      *reinterpret_cast<device float4 *>(state_out + off) = float4(src[0], src[1], src[2], src[3]);
+    } else {
+      *reinterpret_cast<device bfloat4 *>(state_out + off) = bfloat4(bfloat(src[0]), bfloat(src[1]), bfloat(src[2]), bfloat(src[3]));
+    }
+  };
   float state[RowsInFlight][4];
   for (uint r = 0; r < RowsInFlight; ++r)
-    for (uint i = 0; i < 4; ++i)
-      state[r][i] = float(state_in[base(0, r) + i]);
+    load_state(0, r, state[r]);
   for (uint batch = 0; batch < Batches; batch += RowsInFlight) {
     uint value_dim[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r)
@@ -335,22 +356,12 @@ inline void gdn_decode_scan(device const State *state_in,
     float upcoming[RowsInFlight][4] = {};
     if (batch + RowsInFlight < Batches) {
       for (uint r = 0; r < RowsInFlight; ++r)
-        for (uint i = 0; i < 4; ++i)
-          upcoming[r][i] = float(state_in[base(batch + RowsInFlight, r) + i]);
+        load_state(batch + RowsInFlight, r, upcoming[r]);
     }
     for (uint r = 0; r < RowsInFlight; ++r)
-      for (uint i = 0; i < 4; ++i)
-        state_out[base(batch, r) + i] = State(state[r][i]);
-    // A tree lane's value of each of the batch's state rows, which the path
-    // term of every row reads: the 16-row kernel reads it once a batch, which
-    // the compiler leaves in the rows' loop beside the stores of their
-    // outputs, and so runs 16-row trees 12-22% faster (an M5 Pro, the 27B's
-    // and 35B's GDN layers, one and four lanes). The 8-row kernel reads it
-    // once a row and only on the row's path. Read outside the path's
-    // condition (once a batch or once a row), its trees ran 10-20% faster on
-    // an M5 Max and 10-13% faster on an M5 Pro, but 13% slower on the M5 Pro
-    // at one lane of the 27B, and its chains 0.5% slower.
-    constexpr bool kValuesOnce = Rows == 16;
+      store_state(batch, r, state[r]);
+    // Hoist shared.values load once per batch for both 8-row and 16-row trees on Apple7/8 (M1 Max).
+    constexpr bool kValuesOnce = true;
     float lane_values[RowsInFlight];
     if constexpr (Tree && kValuesOnce)
       for (uint r = 0; r < RowsInFlight; ++r)
@@ -362,45 +373,49 @@ inline void gdn_decode_scan(device const State *state_in,
       if constexpr (Tree) {
         // The path's terms, a lane per row of the block, beside the
         // committed state's product with the transformed query.
-        threadgroup const float *query = transformed + token * HeadDim + lane * 4;
+        const float4 qv = *reinterpret_cast<threadgroup const float4 *>(transformed + token * HeadDim + lane * 4);
         const uint row = lane % Rows;
         const bool on_path = lane < Rows && (shared.paths[token] >> row & 1);
         const float coefficient = shared.coefficients[token * Rows + row];
         for (uint r = 0; r < RowsInFlight; ++r) {
-          if constexpr (kValuesOnce)
-            result[r] = on_path ? coefficient * lane_values[r] : 0.0f;
-          else
-            result[r] = on_path ? coefficient * float(shared.values[value_dim[r] * Rows + row]) : 0.0f;
-          for (uint i = 0; i < 4; ++i)
-            result[r] += state[r][i] * query[i];
-          result[r] = simd_sum(result[r]);
+          float acc = on_path ? coefficient * lane_values[r] : 0.0f;
+          acc += state[r][0] * qv.x;
+          acc += state[r][1] * qv.y;
+          acc += state[r][2] * qv.z;
+          acc += state[r][3] * qv.w;
+          result[r] = simd_sum(acc);
         }
       } else {
         const float d = shared.decay[token];
         const float b = float(shared.beta[token]);
-        threadgroup const bfloat *key = shared.keys + token * HeadDim + lane * 4;
-        threadgroup const bfloat *query =
-            shared.queries + token * HeadDim + lane * 4;
+        const float4 kv = float4(*reinterpret_cast<threadgroup const bfloat4 *>(shared.keys + token * HeadDim + lane * 4));
+        const float4 qv = float4(*reinterpret_cast<threadgroup const bfloat4 *>(shared.queries + token * HeadDim + lane * 4));
         float memory[RowsInFlight];
         for (uint r = 0; r < RowsInFlight; ++r) {
-          memory[r] = 0.0f;
-          for (uint i = 0; i < 4; ++i) {
-            state[r][i] *= d;
-            memory[r] += state[r][i] * float(key[i]);
-          }
-          memory[r] = simd_sum(memory[r]);
+          float4 sv = float4(state[r][0], state[r][1], state[r][2], state[r][3]) * d;
+          state[r][0] = sv.x; state[r][1] = sv.y; state[r][2] = sv.z; state[r][3] = sv.w;
+          float m = 0.0f;
+          m += sv.x * kv.x;
+          m += sv.y * kv.y;
+          m += sv.z * kv.z;
+          m += sv.w * kv.w;
+          memory[r] = simd_sum(m);
         }
         for (uint r = 0; r < RowsInFlight; ++r) {
           const float delta =
               (float(shared.values[value_dim[r] * Rows + token]) -
                memory[r]) *
               b;
-          result[r] = 0.0f;
-          for (uint i = 0; i < 4; ++i) {
-            state[r][i] += float(key[i]) * delta;
-            result[r] += state[r][i] * float(query[i]);
-          }
-          result[r] = simd_sum(result[r]);
+          state[r][0] += kv.x * delta;
+          state[r][1] += kv.y * delta;
+          state[r][2] += kv.z * delta;
+          state[r][3] += kv.w * delta;
+          float acc = 0.0f;
+          acc += state[r][0] * qv.x;
+          acc += state[r][1] * qv.y;
+          acc += state[r][2] * qv.z;
+          acc += state[r][3] * qv.w;
+          result[r] = simd_sum(acc);
         }
       }
       if (lane == 0) {
