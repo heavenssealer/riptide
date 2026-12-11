@@ -42,6 +42,8 @@ struct Qwen4Scratch final {
   metal::MetalBuffer streams;
   metal::MetalBuffer normalized;
   metal::MetalBuffer low;
+  metal::MetalBuffer lowTable;
+  metal::MetalBuffer lowSums;
   metal::MetalBuffer gate;
   metal::MetalBuffer weights;
   metal::MetalBuffer branch;

@@ -37,6 +37,7 @@
 // values at four lanes under shader validation and then hung an M1 Max's GPU.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/HyperConnection.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/quant_formats.h"
@@ -695,6 +696,32 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         });
     split_release(counter, tid);
   }
+  if constexpr (Ep == EpHyperLow && F32 && L == 1) {
+    // Fuse hyper_connection_low_table16f into the down projection: all 4 simdgroups
+    // cover one full 64-column Table16F span across 8 rows; transpose in `coefs` (4 KB >= 1 KB).
+    static_assert(Ep != EpHyperLow || kCoefs<F, true> * sizeof(Coef<F>) >= 8 * 64 * sizeof(bfloat),
+                  "coefs holds one 8x64 bfloat span");
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup bfloat *span_buf = reinterpret_cast<threadgroup bfloat *>(coefs);
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      const uint col = sg * 16 + nf * 8 + fm;
+      span_buf[fn * 64 + col] =
+          bfloat(splash_silu(float(bfloat(acc[0][nf].x)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS)));
+      span_buf[(fn + 1) * 64 + col] =
+          bfloat(splash_silu(float(bfloat(acc[0][nf].y)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float *out_table = reinterpret_cast<device float *>(out);
+    device float *out_sums = reinterpret_cast<device float *>(const_cast<device bfloat *>(aux));
+    const uint span = (p.out_offset + tg.x * GGUF_TILE_COLUMNS) / GGUF_TABLE16_SPAN_INPUTS;
+    const uint r0 = sg * 2, r1 = sg * 2 + 1;
+    gguf_sg::write_input(out_table, out_sums, p.out_stride, span, r0, lane,
+                         span_buf[r0 * 64 + 2 * lane], span_buf[r0 * 64 + 2 * lane + 1]);
+    gguf_sg::write_input(out_table, out_sums, p.out_stride, span, r1, lane,
+                         span_buf[r1 * 64 + 2 * lane], span_buf[r1 * 64 + 2 * lane + 1]);
+    return;
+  }
 #pragma unroll
   for (uint r = 0; r < L; ++r)
 #pragma unroll
@@ -1093,6 +1120,10 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
   GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l3_gu, F, 3) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l4_gu, F, 4)
 #define GGUF_SGF_FORMAT(F, f) GGUF_SGF_LANES(gguf_sg::F32Format<F>::type, f)
 QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
+// Fused hyper_connection_low_table16f epilogue for Q4_K / Q6_K down projections (L=1):
+// writes silu(bf16(v) / 4) directly into Table16F (out) and sums (aux), eliminating 81 dispatches/cycle.
+GGUF_SGF_KERNEL(gguf_decode_sgf_q4k_l1_lt16f, gguf_sg::F32Format<FmtQ4K>::type, 1, EpHyperLow, float)
+GGUF_SGF_KERNEL(gguf_decode_sgf_q6k_l1_lt16f, gguf_sg::F32Format<FmtQ6K>::type, 1, EpHyperLow, float)
 #undef GGUF_SGF_FORMAT
 #undef GGUF_SGF_LANES
 #undef GGUF_SGF_EPILOGUES

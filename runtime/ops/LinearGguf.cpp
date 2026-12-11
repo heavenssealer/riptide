@@ -816,6 +816,33 @@ bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept
          std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
 }
 
+bool Linear::takesHyperLowTable16F(const LinearPlan &plan, const Projection &p) noexcept {
+  const LinearConfig c = plan.configuration();
+  const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  return c.tile == LinearTile::GgufRegister && c.fp32Table && tableTiles(plan.workload().rows) == 1 &&
+         plan.destination() == FloatOutput::BFloat16 && !p.rotation && segments.size() == 1 &&
+         (segments.front().formatId == GGUF_FMT_Q4K || segments.front().formatId == GGUF_FMT_Q6K) &&
+         plan.workload().matrix.outputSize % GGUF_TABLE16_SPAN_INPUTS == 0;
+}
+
+void Linear::addHyperLowTable16F(metal::CommandGraph &graph, LinearBuffers b, const Projection &p,
+                                 const LinearPlan &plan, metal::MetalBuffer outTable,
+                                 metal::MetalBuffer outSums) const {
+  const LinearWorkload w = plan.workload();
+  const LinearConfig config = plan.configuration();
+  const auto [n, k] = w.matrix;
+  const QuantizedSegment &s = p.blocks().segments.front();
+  if (b.prepared.layout != LinearInput::Table16F || !b.prepared.source.sameView(b.input))
+    graph.add("decode_linear_gguf_prepare_f", {b.input, b.scratch.input, b.scratch.sums}, k, {k / 32, 1, 1},
+              {128, 1, 1});
+  const auto [partials, counters] = splitScratch(b, config.splits);
+  graph.add(std::string("gguf_decode_sgf_") + s.name() + "_l1_lt16f",
+            {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, std::move(outTable), partials, counters,
+             std::move(outSums)},
+            GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
+            {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+}
+
 FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept {
   return selectFloatTile(calibration_, rows, outputSize, formatId);
 }

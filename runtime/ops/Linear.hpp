@@ -471,6 +471,11 @@ public:
   // HyperLow workload as it plans the plain one, so its sums are the plain
   // plan's bit for bit.
   [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
+  // Whether a register-tile Table16F down projection can fuse hyper_connection_low_table16f
+  // directly into its store (writing silu(bf16(v)/4) into outTable/outSums).
+  [[nodiscard]] static bool takesHyperLowTable16F(const LinearPlan &plan, const Projection &projection) noexcept;
+  void addHyperLowTable16F(metal::CommandGraph &graph, LinearBuffers buffers, const Projection &projection,
+                           const LinearPlan &plan, metal::MetalBuffer outTable, metal::MetalBuffer outSums) const;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,

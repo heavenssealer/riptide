@@ -136,6 +136,8 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
   // A decode step's block keys of every attention layer and each row's mask
   // of its lane's rows it attends (ops::BlockIndexer::addTreeSelect).
   if (decode) {
+    result.push_back({&Qwen4Scratch::lowTable, 0, ops::tableBytes(g.hyperRank, GGUF_TABLE16_ROWS, ops::LinearInput::Table16F), false});
+    result.push_back({&Qwen4Scratch::lowSums, 0, ops::tableSumsBytes(ops::LinearInput::Table16F, g.hyperRank, GGUF_TABLE16_ROWS), false});
     result.push_back({&Qwen4Scratch::qsaBlockKeys, 0, keyFixedBytes(g, true), false});
     result.push_back({&Qwen4Scratch::qsaRowMasks, bytesFor<uint32_t>(1), 0, false});
   }

@@ -163,15 +163,30 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
   const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
-  const bool lowInDown =
-      upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
-  linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
-             lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
-  ops::PreparedInput prepared =
-      lowInDown ? ops::PreparedInput{}
-                : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
-  linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
-             hyper.up, upPlan);
+  const bool lowTableInDown =
+      step.decode && upPlan.input() == ops::LinearInput::Table16F && hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
+      ops::Linear::takesHyperLowTable16F(downPlan, hyper.down);
+  if (lowTableInDown) {
+    linear.addHyperLowTable16F(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
+                               downPlan, h.lowTable, h.lowSums);
+    ops::LinearScratch upScratch = scratch;
+    upScratch.input = h.lowTable;
+    upScratch.sums = h.lowSums;
+    linear.add(step.graph,
+               {.input = h.low, .output = h.gate, .scratch = upScratch,
+                .prepared = {h.low, ops::LinearInput::Table16F}},
+               hyper.up, upPlan);
+  } else {
+    const bool lowInDown =
+        upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
+    linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
+               lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
+    ops::PreparedInput prepared =
+        lowInDown ? ops::PreparedInput{}
+                  : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
+    linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
+               hyper.up, upPlan);
+  }
   return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,
                                       next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain);
 }
