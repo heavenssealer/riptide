@@ -610,6 +610,8 @@ struct Runtime::Impl {
   // cycles teach under --verify-rows auto, greedy and sampled lanes apart.
   LookupAcceptance lookupAcceptance;
   ops::AneFfn *aneFfn;
+  ops::AneMixer *aneMixer = nullptr;
+  bool aneMixerActive = false;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
@@ -772,7 +774,12 @@ struct Runtime::Impl {
       : backend(value.backend),
         model(value.model),
         geometry(RuntimeGeometry::from(value.model, value.kvPages.layout().format, value.stateStorage.layout().target,
-                                       StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes)),
+                                       [&] {
+                                         StreamedParts p = StreamedParts::loaded(value.model, value.blockCache != nullptr);
+                                         p.aneMixer = value.aneMixer != nullptr;
+                                         return p;
+                                       }(),
+                                       value.lanes)),
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
@@ -785,8 +792,11 @@ struct Runtime::Impl {
                         value.model.target)),
         draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens),
-        aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
-        limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
+        aneFfn(value.aneFfn), aneMixer(value.aneMixer), blockCache(value.blockCache),
+        historyStream(value.historyStream),
+        limits(splash::model::commandLimits(
+            geometry, aneFfn ? aneFfn->minimumRows() : (aneMixer ? ops::AneMixer::kMinimumRows : 0),
+            aneMixer != nullptr && !aneFfn)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -2035,8 +2045,14 @@ struct Runtime::Impl {
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
     const uint32_t firstRows = aneFfn ? aneFfn->firstStepRows(rows) : kPrefillRows;
+    const std::array<uint32_t, ops::AneMixer::kSteps> mixerCaps =
+        aneMixerActive && aneMixer ? aneMixer->stepRows(rows)
+                                   : std::array<uint32_t, ops::AneMixer::kSteps>{firstRows, kPrefillRows, kPrefillRows};
+    const auto chunkCap = [&](size_t idx) {
+      return idx < mixerCaps.size() ? mixerCaps[idx] : kPrefillRows;
+    };
     const auto full = [&](const PrefillChunk &chunk) {
-      return chunk.rows == (chunks.size() == 1 ? firstRows : kPrefillRows);
+      return chunk.rows == chunkCap(chunks.size() - 1);
     };
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       const ModelBatchItem &item = items[lane];
@@ -2053,7 +2069,7 @@ struct Runtime::Impl {
         ModelBatchItem &part = sequence.part;
         part = item;
         part.logicalPosition = item.logicalPosition + offset;
-        part.tokenCount = std::min((chunks.size() == 1 ? firstRows : kPrefillRows) - chunk.rows,
+        part.tokenCount = std::min(chunkCap(chunks.size() - 1) - chunk.rows,
                                    item.tokenCount - offset);
         part.inputTokens = item.inputTokens.subspan(offset, part.tokenCount);
         part.stateCaptures.clear();
@@ -2511,7 +2527,8 @@ struct Runtime::Impl {
       model.sequences = sequences[c];
     }
     const std::vector<MetalBuffer> finalHidden =
-        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
+        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn,
+                                aneMixerActive ? aneMixer : nullptr);
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
     PrefillOutputs outputs;
@@ -3892,16 +3909,26 @@ Runtime::prefillAsync(const BatchPlan &plan,
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
     impl_->request(items[lane].requestId).unreadableBlocks.clear();
   CommandGraph graph = impl_->newGraph(Impl::GraphSite::Prefill);
+  uint32_t totalRows = 0;
+  for (const ModelBatchItem &item : items) totalRows += item.tokenCount;
   if (impl_->aneFfn) {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       draws[lane] = impl_->request(items[lane].requestId).rngCounter;
-    uint32_t rows = 0;
-    for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
+    impl_->aneFfn->begin(impl_->aneFfn->steps(totalRows));
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
+  const bool useAneMixer = !impl_->aneFfn && impl_->aneMixer && begins && ends && !reads->active() &&
+                           impl_->geometry.prefillChunks >= ops::AneMixer::kSteps && impl_->aneMixer->splits(totalRows);
+  impl_->aneMixerActive = false;
+  if (useAneMixer) {
+    for (uint32_t lane = 0; lane < items.size(); ++lane)
+      draws[lane] = impl_->request(items[lane].requestId).rngCounter;
+    impl_->aneMixerActive = impl_->aneMixer->begin();
+  }
+  const bool aneMixerRan = impl_->aneMixerActive;
   CommandGraph encodes;
   const auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
+  impl_->aneMixerActive = false;
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A state captured inside the command starts from the lane's context
   // window as the command finds it, whose older rows the command's own rows
@@ -3915,7 +3942,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // has waited for every run of the command.
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());
   Impl *impl = impl_.get();
-  auto finish = [impl, entries, outputs, draws, reads, layers, ends,
+  auto finish = [impl, entries, outputs, draws, reads, layers, ends, aneMixerRan,
                  items = std::move(copiedItems)](CommandTiming &timing) mutable {
     // A chunk whose Neural Engine work failed holds no usable outputs, and
     // the split has stopped: the GPU runs the chunk again alone, which
@@ -3936,11 +3963,13 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // the first run could not read. The first ticket was released before
     // this completion runs (DeferredMetalTicket::wait), so the backend takes
     // the rerun's command, whose time counts in the chunk's.
-    if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
+    if ((impl->aneFfn && !impl->aneFfn->finish(timing)) ||
+        (aneMixerRan && impl->aneMixer && !impl->aneMixer->finish(timing))) {
       for (uint32_t lane = 0; lane < items.size(); ++lane)
         entries[lane]->rngCounter = draws[lane];
       reads->end();
       CommandGraph again, encodes;
+      impl->aneMixerActive = false;
       static_cast<void>(
           impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers));
       const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
@@ -4121,10 +4150,11 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl->counters.totalPrefillGpuSeconds += timing.gpuSeconds;
     return results;
   };
-  const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)),
+  const auto submit = [impl, aneMixerRan, graph = std::make_shared<CommandGraph>(std::move(graph)),
                        completion](const CommandTiming &) {
-    return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
-                        : impl->backend.submitCommandAsync(graph->command(), completion);
+    if (impl->aneFfn) return impl->aneFfn->commit(*graph, completion);
+    if (aneMixerRan && impl->aneMixer) return impl->aneMixer->commit(*graph, completion);
+    return impl->backend.submitCommandAsync(graph->command(), completion);
   };
   std::array<PrefillLane, kLaneCount> lanes{};
   for (uint32_t lane = 0; lane < items.size(); ++lane)
@@ -5050,7 +5080,16 @@ ModelMemoryActual Runtime::actualRuntimeMemory() const {
 
 void Runtime::setAneFfn(ops::AneFfn *split) {
   impl_->aneFfn = split;
-  impl_->limits = splash::model::commandLimits(impl_->geometry, split ? split->minimumRows() : 0);
+  impl_->limits = splash::model::commandLimits(
+      impl_->geometry, split ? split->minimumRows() : (impl_->aneMixer ? ops::AneMixer::kMinimumRows : 0),
+      impl_->aneMixer != nullptr && !split);
+}
+
+void Runtime::setAneMixer(ops::AneMixer *mixer) {
+  impl_->aneMixer = mixer;
+  impl_->limits = splash::model::commandLimits(
+      impl_->geometry, impl_->aneFfn ? impl_->aneFfn->minimumRows() : (mixer ? ops::AneMixer::kMinimumRows : 0),
+      mixer != nullptr && !impl_->aneFfn);
 }
 
 void Runtime::withPrefillFfn(const PrefillFfnUse &use) {
@@ -5088,6 +5127,22 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
         return layers;
       },
       model.target);
+}
+
+std::vector<ops::AneMixer::LayerSpec> aneMixerLayers(const LoadedModel &model) {
+  const auto *qwen4 = std::get_if<Qwen4ExpWeights>(&model.target);
+  if (!qwen4 || qwen4->layout.looped()) return {};
+  std::vector<ops::AneMixer::LayerSpec> layers;
+  layers.reserve(qwen4->layers.size());
+  for (const Qwen4ExpLayerWeights &layer : qwen4->layers) {
+    std::visit(
+        [&](const auto &mixer) {
+          constexpr bool isAttn = std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenAttentionWeights>;
+          layers.push_back({isAttn, &mixer.inputProjection, &mixer.outputProjection});
+        },
+        layer.mixer);
+  }
+  return layers;
 }
 
 void withPrefillArena(

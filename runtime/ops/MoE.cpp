@@ -190,7 +190,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   }();
   static const bool shuffleQ4K = [] {
     const char *option = std::getenv("SPLASH_M1_SHUFFLE_Q4K");
-    return option && std::string_view(option) == "1";
+    return !option || std::string_view(option) != "0";
   }();
   const std::string gateKernel = kitani
       ? (shuffleQ4K ? "kitani_q4k_gate_up_shuffle" : pairedQ4K ? "kitani_q4k_gate_up_pair" : "kitani_q4k_gate_up_routed9")

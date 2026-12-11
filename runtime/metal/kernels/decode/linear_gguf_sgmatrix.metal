@@ -208,6 +208,15 @@ inline half2 nibble_subnormal(uint word, uint f) {
   const uint at = f < 2 ? word : word >> 8;
   return as_type<half2>(at & (f & 1 ? 0x00F000F0u : 0x000F000Fu));
 }
+// The exact half operand code * 2^-24 of pair f of a Q6_K chunk (16 times that of an odd pair, max 1008 <= 1023,
+// still an exact fp16 subnormal): avoids nibble6_operand's exponent OR and per-pair half2 subtraction, seeding each
+// 16-input MMA chain from -32 * sum * 2^-24 = seed * (0.2 / 2^24) instead.
+inline half2 nibble6_subnormal(uint2 chunk, uint f) {
+  const uint at = f < 2 ? chunk.x : chunk.x >> 8;
+  const uint high = f < 2 ? chunk.y << 4 : chunk.y >> 4;
+  return as_type<half2>((at & (f & 1 ? 0x00F000F0u : 0x000F000Fu)) |
+                        (high & (f & 1 ? 0x03000300u : 0x00300030u)));
+}
 // The same of a 5-bit chunk in Q5_K's planes, its fifth bits (pair p's at bits 2p and 16 + 2p) at bit 8 of each
 // halfword: 1 + code / 64, exact for codes to 31, where operand_f32 shifts them below the nibble and subtracts. On
 // an M2 Max this takes 4-5% off the 27B's Q5_K projections at one lane (1-2.5% at two to four), and the 27B in
@@ -293,6 +302,12 @@ template <> struct NibbleSpan<ZeroAsMin<FmtPQ20>> { static constexpr constant bo
 template <> struct F32Format<FmtPQ20> { typedef ZeroAsMin<FmtPQ20> type; };
 template <> struct F32Format<FmtQ20> { typedef ZeroAsMin<FmtQ20> type; };
 template <> struct F32Format<FmtIQ3XXS> { typedef IQ3XXSSignTable type; };
+// 4-bit chunk formats whose F32 per-32 chains use nibble_subnormal (code * 2^-24, scale 2^24 * s, offset m).
+template <class F> struct NibbleSubnormalChunk { static constexpr constant bool value = false; };
+template <> struct NibbleSubnormalChunk<FmtQ4K> { static constexpr constant bool value = true; };
+template <> struct NibbleSubnormalChunk<FmtQ41> { static constexpr constant bool value = true; };
+template <> struct NibbleSubnormalChunk<ZeroAsMin<FmtQ40>> { static constexpr constant bool value = true; };
+template <> struct NibbleSubnormalChunk<FmtAffine<4, 1>> { static constexpr constant bool value = true; };
 // Formats with a min per 32 inputs whose chunk is one word of 4-bit codes in Q4_K's order (Q4_K, Q4_1, Q4_0 as
 // ZeroAsMin, MLX affine 4-bit in groups of 32), or 5-bit codes in Q5_K's planes (Q5_K, Q5_1, Q5_0 as ZeroAsMin):
 // their F32 chains per 32 inputs take nibble_operand too.
@@ -304,18 +319,26 @@ template <> struct NibbleChunk<FmtAffine<4, 1>> { static constexpr constant bool
 template <> struct NibbleChunk<FmtQ5K> { static constexpr constant bool value = true; };
 template <> struct NibbleChunk<FmtQ51> { static constexpr constant bool value = true; };
 template <> struct NibbleChunk<ZeroAsMin<FmtQ50>> { static constexpr constant bool value = true; };
-// Q6_K and Q3_K, whose F32 chains per 16 inputs take nibble6_operand and q3_operand, (code - zero) / Scale,
-// unseeded.
-template <class F> struct CenteredChunk { static constexpr constant bool value = false; };
+// Q6_K and Q3_K, whose F32 chains per 16 inputs take nibble6_operand / q3_operand;
+// Q6_K at L == 1 (8 rows) uses nibble6_subnormal seeded from Table16F's 16-input seeds,
+// avoiding the exponent OR and half2 subtraction (-5.6% on 96k/248k Q6_K LM heads, -1.7% on 2048x4096).
+template <class F> struct CenteredChunk {
+  static constexpr constant bool value = false;
+  static constexpr constant bool SubnormalSeeded = false;
+};
 template <> struct CenteredChunk<FmtQ6K> {
   static constexpr constant bool value = true;
   static constexpr constant float Scale = 64;
+  static constexpr constant bool SubnormalSeeded = true;
   static half2 operand(uint2 chunk, uint f) { return nibble6_operand(chunk, f); }
+  static half2 subnormalOperand(uint2 chunk, uint f) { return nibble6_subnormal(chunk, f); }
 };
 template <> struct CenteredChunk<FmtQ3K> {
   static constexpr constant bool value = true;
   static constexpr constant float Scale = 8;
+  static constexpr constant bool SubnormalSeeded = false;
   static half2 operand(uint2 chunk, uint f) { return q3_operand(chunk, f); }
+  static half2 subnormalOperand(uint2 chunk, uint f) { return q3_operand(chunk, f); }
 };
 
 // The exact bf16 operand of pair f of a chunk.
@@ -381,7 +404,8 @@ template <class F, bool F32 = false> inline Coef<F> coefficient(CoefSource<F> sr
   if constexpr (F::ScaleInChunk) k = F::coef(src.meta, src.chunk);
   else k = F::coef(src.meta, ushort(g % F::MetaGroups));
   const float s = h ? k.s.y : k.s.x, m = h ? k.m.y : k.m.x;
-  if constexpr (S::HasMin && S::Seeded) return float2(s, m * (-1.0f / kZeroPointOffset));
+  if constexpr (F32 && NibbleSubnormalChunk<F>::value) return float2(16777216.0f * s, m);
+  else if constexpr (S::HasMin && S::Seeded) return float2(s, m * (-1.0f / kZeroPointOffset));
   else if constexpr (S::HasMin && S::Wide) return float2(s, m);
   else if constexpr (S::HasMin) return float2(s, fma(-128.0f, s, m));
   else return s;
@@ -451,27 +475,54 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
     // M2 Max, 2.4-2.8% off MLX 4-bit's 27B projections at one lane and 0.7-1.6% at two to four.
     constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
     constexpr uint I = (NC * S::J / JS + 31) / 32;
-    CoefSource<F> src[I];
+    // When every group in the coefficient unit belongs to the same superblock (e.g. Q4_K, Q6_K: 2 * UnitSpans == MetaGroups),
+    // each lane's e % NC is invariant across i = 0..I-1, so loading Meta once cuts 4x-8x redundant meta loads and frees 12-35 regs/thread.
+    constexpr bool single_meta = !F::ScaleInChunk && 2 * S::UnitSpans == F::MetaGroups;
+    if constexpr (single_meta) {
+      const uint col = plane_row + (lane % NC);
+      const uint meta_units = groups / F::MetaGroups;
+      CoefSource<F> single_src;
+      single_src.meta =
+          F::loadMeta(meta + ((ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS)
-        src[i] = coefficient_source<F, F32>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, JS * (e / NC));
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          C k = coefficient<F, F32>(single_src, u, JS * (e / NC));
+          if constexpr (F32 && NibbleChunk<F>::value && !NibbleSubnormalChunk<F>::value)
+            k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          if constexpr (F32 && CenteredChunk<F>::value)
+            k = (L == 1 && CenteredChunk<F>::SubnormalSeeded ? 16777216.0f : CenteredChunk<F>::Scale) * k;
+          if constexpr (F32) cu[JS * (e / NC) * NC + e % NC] = k;
+          else cu[e] = k;
+        }
+      }
+    } else {
+      CoefSource<F> src[I];
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS) {
-        C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
-        // The F32 per-32 nibble chains' epilogue factors, 64 s and m - 64 s (code = 64 (operand - 1)), once per
-        // coefficient rather than per chain: on an M2 Max, 1-2% off Q4_K's, Q4_0's and Q5_K's 27B projections at one to
-        // three lanes (Q4_K and Q4_0 0.3% more at four).
-        if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
-        // The centered chains' Scale s.
-        if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
-        if constexpr (F32) cu[JS * (e / NC) * NC + e % NC] = k;
-        else cu[e] = k;
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS)
+          src[i] = coefficient_source<F, F32>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, JS * (e / NC));
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
+          // The F32 per-32 nibble chains' epilogue factors, 64 s and m - 64 s (code = 64 (operand - 1)), once per
+          // coefficient rather than per chain: on an M2 Max, 1-2% off Q4_K's, Q4_0's and Q5_K's 27B projections at one to
+          // three lanes (Q4_K and Q4_0 0.3% more at four).
+          if constexpr (F32 && NibbleChunk<F>::value && !NibbleSubnormalChunk<F>::value)
+            k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          // The centered chains' Scale s (2^24 * s for L == 1 subnormal Q6_K).
+          if constexpr (F32 && CenteredChunk<F>::value)
+            k = (L == 1 && CenteredChunk<F>::SubnormalSeeded ? 16777216.0f : CenteredChunk<F>::Scale) * k;
+          if constexpr (F32) cu[JS * (e / NC) * NC + e % NC] = k;
+          else cu[e] = k;
+        }
       }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -533,9 +584,11 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
       } else
 #pragma unroll
       for (uint q = 0; q < 2; ++q) {
+        constexpr bool subnormal_nibbles = F32 && NibbleSubnormalChunk<F>::value;
         constexpr bool nibbles = F32 && NibbleChunk<F>::value;
         static_assert(!nibbles || (S::HasMin && !S::Seeded && !S::Wide), "nibble chains close against a min");
         constexpr bool centered = F32 && CenteredChunk<F>::value;
+        constexpr bool subnormal_centered = centered && L == 1 && CenteredChunk<F>::SubnormalSeeded;
         static_assert(!centered || (!S::HasMin && S::Seeded), "centered chains take a zero point");
         vec<OperandType<F, F32>, 2> a[2][4];
         C cs[S::CG][2];
@@ -543,7 +596,9 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         for (uint nf = 0; nf < 2; ++nf) {
 #pragma unroll
           for (uint f = 0; f < 4; ++f) {
-            if constexpr (nibbles) a[nf][f] = nibble_operand(cur[nf][q], f);
+            if constexpr (subnormal_nibbles) a[nf][f] = nibble_subnormal(cur[nf][q], f);
+            else if constexpr (nibbles) a[nf][f] = nibble_operand(cur[nf][q], f);
+            else if constexpr (subnormal_centered) a[nf][f] = CenteredChunk<F>::subnormalOperand(cur[nf][q], f);
             else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(cur[nf][q], f);
             else if constexpr (F32) a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
             else a[nf][f] = operand<F>(cur[nf][q], f, lut);
@@ -572,10 +627,18 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
             }
           }
 #pragma unroll
-          for (uint h = 0; h < S::CG; ++h)   // a 16-input chain's seed from the table, a term's once from its sum
-            seed[h] = !S::Seeded || centered ? float2(0)
-                      : S::CG == 2 ? *(device const float2 *)(seeds + ulong(r) * tileSums + (2 * q + h) * 8 + fn)
-                                   : -float(kZeroPointOffset) * sum;
+          for (uint h = 0; h < S::CG; ++h) {  // a 16-input chain's seed from the table, a term's once from its sum
+            if constexpr (subnormal_centered) {
+              seed[h] = *(device const float2 *)(seeds + ulong(r) * tileSums + (2 * q + h) * 8 + fn) *
+                        (0.2f / 16777216.0f);
+            } else if constexpr (centered) {
+              seed[h] = float2(0);
+            } else {
+              seed[h] = !S::Seeded ? float2(0)
+                        : S::CG == 2 ? *(device const float2 *)(seeds + ulong(r) * tileSums + (2 * q + h) * 8 + fn)
+                                     : -float(kZeroPointOffset) * sum;
+            }
+          }
 #pragma unroll
           for (uint h = 0; h < S::CG; ++h) {
 #pragma unroll
@@ -696,28 +759,54 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   for (uint u = u0_split; u < u1_split; ++u) {
     constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
     constexpr uint I = (NC * S::J / JS + 31) / 32;
-    CoefSource<F> src[I];
+    constexpr bool single_meta = !F::ScaleInChunk && 2 * S::UnitSpans == F::MetaGroups;
+    if constexpr (single_meta) {
+      const bool is_up = (lane % NC) >= 8;
+      device uchar *mm = is_up ? um : gm;
+      const uint col = plane_row + (is_up ? (lane % NC - 8) : (lane % NC));
+      const uint meta_units = groups / F::MetaGroups;
+      CoefSource<F> single_src;
+      single_src.meta =
+          F::loadMeta(mm + ((ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS) {
-        const bool is_up = (e % NC) >= 8;
-        device uchar *mw0 = is_up ? u0 : g0;
-        device uchar *mw1 = is_up ? u1 : g1;
-        device uchar *mm = is_up ? um : gm;
-        const uint col = plane_row + (is_up ? (e % NC - 8) : (e % NC));
-        src[i] = coefficient_source<F, F32>(mw0, mw1, mm, plane_tile, groups, col, u, JS * (e / NC));
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          C k = coefficient<F, F32>(single_src, u, JS * (e / NC));
+          if constexpr (F32 && NibbleChunk<F>::value && !NibbleSubnormalChunk<F>::value)
+            k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          if constexpr (F32 && CenteredChunk<F>::value)
+            k = (L == 1 && CenteredChunk<F>::SubnormalSeeded ? 16777216.0f : CenteredChunk<F>::Scale) * k;
+          cu[JS * (e / NC) * NC + e % NC] = k;
+        }
       }
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      CoefSource<F> src[I];
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS) {
-        C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
-        if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
-        if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
-        cu[JS * (e / NC) * NC + e % NC] = k;
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          const bool is_up = (e % NC) >= 8;
+          device uchar *mw0 = is_up ? u0 : g0;
+          device uchar *mw1 = is_up ? u1 : g1;
+          device uchar *mm = is_up ? um : gm;
+          const uint col = plane_row + (is_up ? (e % NC - 8) : (e % NC));
+          src[i] = coefficient_source<F, F32>(mw0, mw1, mm, plane_tile, groups, col, u, JS * (e / NC));
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
+          if constexpr (F32 && NibbleChunk<F>::value && !NibbleSubnormalChunk<F>::value)
+            k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          if constexpr (F32 && CenteredChunk<F>::value)
+            k = (L == 1 && CenteredChunk<F>::SubnormalSeeded ? 16777216.0f : CenteredChunk<F>::Scale) * k;
+          cu[JS * (e / NC) * NC + e % NC] = k;
+        }
       }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -778,9 +867,11 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
       } else
 #pragma unroll
       for (uint q = 0; q < 2; ++q) {
+        constexpr bool subnormal_nibbles = F32 && NibbleSubnormalChunk<F>::value;
         constexpr bool nibbles = F32 && NibbleChunk<F>::value;
         static_assert(!nibbles || (S::HasMin && !S::Seeded && !S::Wide), "nibble chains close against a min");
         constexpr bool centered = F32 && CenteredChunk<F>::value;
+        constexpr bool subnormal_centered = centered && L == 1 && CenteredChunk<F>::SubnormalSeeded;
         static_assert(!centered || (!S::HasMin && S::Seeded), "centered chains take a zero point");
         vec<OperandType<F, F32>, 2> a[2][4];
         C cs[S::CG][2];
@@ -788,7 +879,9 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
         for (uint nf = 0; nf < 2; ++nf) {
 #pragma unroll
           for (uint f = 0; f < 4; ++f) {
-            if constexpr (nibbles) a[nf][f] = nibble_operand(cur[nf][q], f);
+            if constexpr (subnormal_nibbles) a[nf][f] = nibble_subnormal(cur[nf][q], f);
+            else if constexpr (nibbles) a[nf][f] = nibble_operand(cur[nf][q], f);
+            else if constexpr (subnormal_centered) a[nf][f] = CenteredChunk<F>::subnormalOperand(cur[nf][q], f);
             else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(cur[nf][q], f);
             else if constexpr (F32) a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
             else a[nf][f] = operand<F>(cur[nf][q], f, lut);
@@ -805,9 +898,17 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
           float2 sum = float2(0), seed[S::CG];
           if (S::HasMin && !S::Seeded) sum = *(device const float2 *)(s32 + ulong(r) * tileSums + q * 8 + fn);
 #pragma unroll
-          for (uint h = 0; h < S::CG; ++h)
-            seed[h] = S::Seeded && !centered ? *(device const float2 *)(seeds + ulong(r) * tileSums + (2 * q + h) * 8 + fn)
-                                : float2(0);
+          for (uint h = 0; h < S::CG; ++h) {
+            if constexpr (subnormal_centered) {
+              seed[h] = *(device const float2 *)(seeds + ulong(r) * tileSums + (2 * q + h) * 8 + fn) *
+                        (0.2f / 16777216.0f);
+            } else if constexpr (centered) {
+              seed[h] = float2(0);
+            } else {
+              seed[h] = S::Seeded ? *(device const float2 *)(seeds + ulong(r) * tileSums + (2 * q + h) * 8 + fn)
+                                  : float2(0);
+            }
+          }
 #pragma unroll
           for (uint h = 0; h < S::CG; ++h) {
 #pragma unroll

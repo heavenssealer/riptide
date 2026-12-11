@@ -349,6 +349,19 @@ int main(int argc, char **argv) {
                                      nullptr);
       // Every cycle verifies, and so retains, every row of its block.
       model::RuntimeContext context{backend, model, pages, states, operators};
+      std::unique_ptr<ops::AneMixer> aneMixer;
+      if (std::getenv("SPLASH_ANE_MIXER") != nullptr) {
+        const auto mixerLayers = model::aneMixerLayers(model);
+        if (!mixerLayers.empty() && ops::AneMixer::unsupported(mixerLayers) == nullptr) {
+          const bool splitOut = std::getenv("SPLASH_ANE_MIXER_NO_OUT") == nullptr;
+          aneMixer = std::make_unique<ops::AneMixer>(backend, operators.linear(), mixerLayers, nullptr, splitOut);
+          const double err = aneMixer->verify(operators.linear());
+          std::printf("ane-mixer: active (%s, verify relRMS=%.4f%%, %.1f MiB)\n",
+                      splitOut ? "input+output split" : "input only", 100.0 * err,
+                      static_cast<double>(aneMixer->allocatedBytes()) / (1024.0 * 1024.0));
+          context.aneMixer = aneMixer.get();
+        }
+      }
       context.verifyRows = model::VerifyRows::All;
       model::Runtime executor(context);
 

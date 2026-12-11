@@ -246,6 +246,53 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
   device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
   x += ulong(half_m * kPrefillSimdgroupRows - h.shift) * input_size;
+  if constexpr (!F::ScaleInChunk) {
+    // All 128 threads stage in parallel: threads 0..63 decode chunks 0,1 and threads 64..127 decode chunks 2,3.
+    const ushort c_base = ushort((thread_index >> 6) * 2);
+    uint unit = step_begin / F::MetaGroups;
+    typename F::Meta hdr = F::loadMeta(cm + ulong(unit) * QUANT_TILE_ROWS * F::MetaBytes);
+    typename F::Chunk ch0 = F::loadChunk(c0 + ulong(step_begin) * QUANT_TILE_ROWS * F::P0,
+                                         c1 + ulong(step_begin) * QUANT_TILE_ROWS * F::P1, c_base);
+    typename F::Chunk ch1 = F::loadChunk(c0 + ulong(step_begin) * QUANT_TILE_ROWS * F::P0,
+                                         c1 + ulong(step_begin) * QUANT_TILE_ROWS * F::P1, ushort(c_base + 1));
+    for (uint step = step_begin; step < step_end; ++step) {
+      threadgroup half *buffer = stage + ((step - step_begin) & 1) * kPrefillStage;
+      const uint u = step / F::MetaGroups;
+      if (u != unit) {
+        hdr = F::loadMeta(cm + ulong(u) * QUANT_TILE_ROWS * F::MetaBytes);
+        unit = u;
+      }
+      const QuantCoef k = F::coef(hdr, ushort(step % F::MetaGroups));
+      threadgroup half *dst = buffer + column * kStride;
+      half4 lo0, hi0, lo1, hi1;
+      dequant_chunk<F>(ch0, k, tl, lo0, hi0);
+      dequant_chunk<F>(ch1, k, tl, lo1, hi1);
+#pragma unroll
+      for (ushort t = 0; t < 4; ++t) {
+        *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c_base) = half2(lo0[t], hi0[t]);
+        *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * (c_base + 1)) = half2(lo1[t], hi1[t]);
+      }
+      if (step + 1 < step_end) {
+        ch0 = F::loadChunk(c0 + ulong(step + 1) * QUANT_TILE_ROWS * F::P0,
+                           c1 + ulong(step + 1) * QUANT_TILE_ROWS * F::P1, c_base);
+        ch1 = F::loadChunk(c0 + ulong(step + 1) * QUANT_TILE_ROWS * F::P0,
+                           c1 + ulong(step + 1) * QUANT_TILE_ROWS * F::P1, ushort(c_base + 1));
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (owns) {
+        uint2 v[FM][2];
+        if (!Live || full)
+          load_inputs<FM>(x, input_size, step * kStep, l, v);
+        else
+          load_live_inputs<FM>(x, input_size, step * kStep, l, live, v);
+        threadgroup const half *mine = buffer + half_n * kSimdgroupStage;
+        mma_group<FM>(v, [&](uint i, uint j) {
+          return *reinterpret_cast<threadgroup const half2 *>(mine + (8 * i + l.fm) * kStride + 8 * j + l.fn);
+        }, acc);
+      }
+    }
+    return owns;
+  }
   typename F::Payload packed;
   typename F::Meta hdr;
   uint unit = step_begin / F::MetaGroups;

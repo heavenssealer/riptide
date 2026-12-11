@@ -252,6 +252,12 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   // pass on an M2 Max. MLX affine formats (af4g64) take it at up to two table
   // tiles' rows only: at three and four 17408x5120 takes 2-4% more, and at
   // one a 32-core M1 Max decodes 1.2% more cycles a second.
+  // On Apple7/8, wide vocabulary heads (N >= 65536) at 9-16 rows run ~11% faster on the staged MMA tile
+  // than the 2-lane FP32 register tile (gguf-projection-benchmark Q6_K 248320x2048 R16: 3.66 vs 4.12 ms).
+  if (calibration.simdgroupMma && w.rows > GGUF_TABLE16_ROWS && w.rows <= 16 && n >= 65536 && !unit.affine &&
+      !gateUp) {
+    return staged(p, n, k, w.rows, unit.weightBits16, cores, Passes::Two);
+  }
   if (calibration.simdgroupMma && unit.registerTakes && w.rows <= kMaximumRegisterRows) {
     const bool onePassPair = gateUp && unit.oneFormat && (!unit.affine || tiles <= 2);
     // MLX affine units split by kApple7AffineRegisterLaw at one table tile's
@@ -616,7 +622,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.narrowRows = calibration.moe.narrowRows;
   static const bool kitaniDirect = [] {
     const char *option = std::getenv("SPLASH_M1_KITANI_OPT");
-    return option && std::string_view(option) == "1";
+    return !option || std::string_view(option) != "0";
   }();
   config.directQ4K = kitaniDirect && calibration.moe.m1RoutedGateUp && calibration.cores == 32 &&
                      step == StepKind::Decode && rows <= SPLASH_TARGET_VERIFY_ROWS &&

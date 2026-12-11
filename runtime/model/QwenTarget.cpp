@@ -383,6 +383,67 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
              mixer.outputProjection, outputPlan);
 }
 
+void QwenTarget::addPrefillMixerCore(PrefillStep &step, const QwenGdnWeights &mixer) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const uint32_t layer = step.gdnLayer++;
+  for (const QwenTargetPrefillSequence &sequence : step.sequences) {
+    const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
+      return rowsOf<uint16_t>(buffer, sequence.rowBegin, sequence.rows, width);
+    };
+    const auto f32 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
+      return rowsOf<float>(buffer, sequence.rowBegin, sequence.rows, width);
+    };
+    std::vector<ops::GdnPrefillCapture> captures;
+    captures.reserve(sequence.stateCaptures.size() + 1);
+    for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
+      captures.push_back({capture.row, capture.convolution[layer], capture.recurrent[layer]});
+    if (!sequence.endCodes.empty())
+      captures.push_back({sequence.rows, {}, sequence.endCodes[layer]});
+    ops::GDN::addPrefill(
+        step.graph, backend_,
+        {u16(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, sequence.convolutionIn[layer],
+         sequence.convolutionOut[layer], u16(b.gdnQueries, geometry_.gdnKeyWidth()),
+         u16(b.gdnKeys, geometry_.gdnKeyWidth()), u16(b.gdnValues, geometry_.attentionWidth), mixer.decay,
+         mixer.timeBias, f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
+         sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
+         mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
+        geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
+        geometry_.stateLayout.cachedCodes);
+  }
+}
+
+void QwenTarget::addPrefillMixerCore(PrefillStep &step, const QwenAttentionWeights &mixer,
+                                     std::span<const ops::AttentionBlocks> blocks) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const uint32_t layer = step.attentionLayer++;
+  const ops::AttentionVariant variant = geometry_.attentionVariant(layer);
+  if (!blocks.empty() && blocks.size() != step.sequences.size())
+    throw std::invalid_argument("Qwen attention blocks do not match its sequences");
+  const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
+  const ops::AttentionRows rows{b.laneRows, step.rows, metal::MetalBuffer{}};
+  const std::span<const metal::MetalBuffer> pageTables =
+      std::span(step.pageTables[geometry_.kvLayout.blockPage(layer)]).first(sequences.size());
+  ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
+                                     b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
+                                     geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+  std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
+  for (size_t index = 0; index < step.sequences.size(); ++index) {
+    const QwenTargetPrefillSequence &sequence = step.sequences[index];
+    const uint32_t firstPage = sequence.chunk.committed_tokens / kv::kPageTokens;
+    const PrefillKv history =
+        step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
+                             kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
+                             {pageTables[index], step.kvLayers[layer]});
+    histories[index] = {history.kv, history.table, blocks.empty() ? ops::AttentionBlocks{} : blocks[index]};
+  }
+  const ops::AttentionPlan &plan = variant.windowTokens ? *step.windowedAttention : *step.attention;
+  static_cast<void>(ops::PagedAttention::addAttention(
+      step.graph, plan, b.fullQueries, b.attentionPartials, b.attentionStatistics, sequences,
+      std::span(histories).first(sequences.size()), rows,
+      {b.fullPacked, b.attentionHidden, ops::AttentionOutput::Every, b.linearScratch, ops::LinearInput::Plain},
+      mixer.sinks));
+}
+
 // The norm writes the rows as the FFN's first plan takes them (swiGluInput):
 // a decode step's and a short chunk's gate/up plan, a longer chunk's gate.
 void QwenTarget::addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops::NormWeights &norm,
@@ -512,7 +573,8 @@ public:
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                                              const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) override {
+                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn,
+                                             ops::AneMixer *) override {
     std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
     for (PrefillStep &step : steps) planAttention(step);
     return addPrefillLayers(std::span(steps), *this, layers);

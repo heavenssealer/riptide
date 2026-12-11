@@ -32,7 +32,8 @@ public:
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
+                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn,
+                                                           ops::AneMixer *aneMixer) override;
   void addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
                         metal::MetalBuffer captured) const override;
   void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) override;
@@ -73,6 +74,7 @@ private:
     std::vector<Qwen4Blocks> blocks{};
     Qwen4LaneBlocks laneBlocks{};
     std::span<const uint32_t> indexOffsets{};
+    uint32_t deferCombineEnd = 0;
   };
   // The family's prefill layers. The streams start as the embedding's rows;
   // every MoE adds its rows to zeros into the branch the next mix adds to the
@@ -80,7 +82,11 @@ private:
   // its final hidden (QwenTargetDecodeBuffers::finalHidden).
   void addPrefillBegin(PrefillStep &step) const;
   [[nodiscard]] bool attends(uint32_t index) const;
+  void addPrefillPle(PrefillStep &step, const Qwen4ExpLayerWeights &layer) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
+  [[nodiscard]] std::vector<metal::MetalBuffer> addPrefillLayersAneMixer(std::span<PrefillStep> steps,
+                                                                         QwenPrefillLayers layers,
+                                                                         ops::AneMixer &aneMixer) const;
   // The PLE history a state captured `capture.row` rows into a sequence
   // holds: the history of `auxiliaryIn` advanced by those rows of the
   // sequence's convolution inputs from `rowBegin` of the chunk's scratch.

@@ -83,6 +83,7 @@ public:
   [[nodiscard]] ModelTelemetry
   telemetry() const noexcept override;
   void setAneFfn(ops::AneFfn *split) override;
+  void setAneMixer(ops::AneMixer *mixer) override;
   void withPrefillFfn(const PrefillFfnUse &use) override;
 
 private:

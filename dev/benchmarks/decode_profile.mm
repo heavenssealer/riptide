@@ -924,6 +924,19 @@ int main(int argc, char **argv) {
                                       governor.allocationAdmission(),
                                       model.stateLayout(stateFormat), nullptr);
       model::RuntimeContext context{backend, model, pages, states, operators};
+      std::unique_ptr<ops::AneMixer> aneMixer;
+      if (std::getenv("SPLASH_ANE_MIXER") != nullptr) {
+        const auto mixerLayers = model::aneMixerLayers(model);
+        if (!mixerLayers.empty() && ops::AneMixer::unsupported(mixerLayers) == nullptr) {
+          const bool splitOut = std::getenv("SPLASH_ANE_MIXER_NO_OUT") == nullptr;
+          aneMixer = std::make_unique<ops::AneMixer>(backend, operators.linear(), mixerLayers, nullptr, splitOut);
+          const double err = aneMixer->verify(operators.linear());
+          std::printf("ane-mixer: active (%s, verify relRMS=%.4f%%, %.1f MiB)\n",
+                      splitOut ? "input+output split" : "input only", 100.0 * err,
+                      static_cast<double>(aneMixer->allocatedBytes()) / (1024.0 * 1024.0));
+          context.aneMixer = aneMixer.get();
+        }
+      }
       context.verifyRows = verifyRows;
       // The lanes a start runs that profiles its widths: the default's, or
       // more as --max-concurrent-requests asks.
@@ -1040,10 +1053,17 @@ int main(int argc, char **argv) {
       // Prefill: fused timing first, then the attributed replay. Both cover
       // every chunk of the prompt.
       const double prefillBefore = executor.telemetry().totalPrefillGpuSeconds;
+      const double wallBefore = executor.telemetry().totalPrefillWallSeconds;
       prefill(executor, lanes[0], prompt, answer);
       const double prefillFused =
           executor.telemetry().totalPrefillGpuSeconds - prefillBefore;
-      if (attribute) {
+      const double prefillWall =
+          executor.telemetry().totalPrefillWallSeconds - wallBefore;
+      std::printf("== prefill %zu rows: %.2f ms wall (%.1f tok/s), %.2f ms gpu ==\n",
+                  prompt.size(), prefillWall * 1e3,
+                  prefillWall > 0 ? static_cast<double>(prompt.size()) / prefillWall : 0.0,
+                  prefillFused * 1e3);
+      if (attribute && !aneMixer) {
         executor.end(lanes[0].id);
         BackendInstrumentation::setDispatchProfiling(backend, true);
         prefill(executor, lanes[0], prompt, answer);

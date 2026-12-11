@@ -27,6 +27,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class AneMixer;
 } // namespace splash::ops
 
 namespace splash::kv {
@@ -536,7 +537,8 @@ public:
                                                                    std::span<const QwenTargetPrefillChunk> chunks,
                                                                    const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                                    QwenPrefillLayers layers,
-                                                                   ops::AneFfn *aneFfn = nullptr) = 0;
+                                                                   ops::AneFfn *aneFfn = nullptr,
+                                                                   ops::AneMixer *aneMixer = nullptr) = 0;
   // Adds what only a state captured inside a prefill sequence's rows runs:
   // for a sequence of the first chunk from auxiliary state `auxiliaryIn`,
   // capturing after its first row into `captured`. That is Flash-Next's PLE
@@ -771,6 +773,13 @@ protected:
                        BlockOutput output) const;
   void addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &mixer, ops::PreparedInput normalized,
                        BlockOutput output, std::span<const ops::AttentionBlocks> blocks = {}) const;
+  // Runs only the core GDN scan or Q/K/V projection + PagedAttention of a
+  // prompt prefill step (assuming inputProjection already populated gdnPacked
+  // or fullPacked), writing gdnHidden or attentionHidden for a subsequent
+  // output projection (e.g. AneMixer).
+  void addPrefillMixerCore(PrefillStep &step, const QwenGdnWeights &mixer) const;
+  void addPrefillMixerCore(PrefillStep &step, const QwenAttentionWeights &mixer,
+                           std::span<const ops::AttentionBlocks> blocks = {}) const;
   // The FFNs of a layer whose residual is one row of hiddenSize values: each
   // reads the RMS norm `norm` of the mixer's `residual` rows and adds its
   // output to them into `output`. A dense SwiGLU, in a prefill on the

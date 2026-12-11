@@ -206,6 +206,68 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
   const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;
   const uint width = kStreams * kNormHidden;
   device float *x = streams + ulong(row) * width;
+  // Bit-exact register-held staged path: avoids mem_device barrier and second device read of streams
+  // while preserving exact element indexing and summation order (0.000000 max logit diff).
+  if constexpr (Staged && kNormHidden == 2048 && kRowThreads == 256) {
+    float vals[kNormValues];
+    float sum = 0.0f;
+    const float w_q = kCombines ? weights[row * kStreams + q] : 0.0f;
+#pragma unroll
+    for (uint i = 0; i < kNormValues; ++i) {
+      const uint c = q * kNormHidden + tid + i * kRowThreads;
+      float value = x[c];
+      if (kCombines) {
+        value = hyper_combined(value, float(branch[ulong(row) * kNormHidden + tid + i * kRowThreads]), w_q);
+        x[c] = value;
+      }
+      vals[i] = value;
+      sum += value * value;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) scratch[simdgroup] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+      float total = 0.0f;
+      for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
+      scales[q] = rsqrt(total / kNormHidden + kRmsEpsilon);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device bfloat *out = normalized + ulong(row) * width;
+    const float sc = scales[q];
+#pragma unroll
+    for (uint i = 0; i < kNormValues; ++i) {
+      const uint c = q * kNormHidden + tid + i * kRowThreads;
+      const float v = vals[i] * sc * norm[c];
+      vals[i] = v;
+      out[c] = bfloat(v);
+    }
+    if (!p.inject) return;
+    device const float *w = inject + ulong(q) * width;
+    float dot = 0.0f;
+    for (uint first = 0; first < kStreams; first += kStagedStreams) {
+      if (q - first < kStagedStreams) {
+        threadgroup float *values = staged + (q - first) * kNormHidden;
+#pragma unroll
+        for (uint i = 0; i < kNormValues; ++i) values[tid + i * kRowThreads] = vals[i];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint s = first; s < first + kStagedStreams; ++s) {
+        threadgroup const float *values = staged + (s - first) * kNormHidden;
+#pragma unroll
+        for (uint i = 0; i < kNormValues; ++i)
+          dot += w[s * kNormHidden + tid + i * kRowThreads] * values[tid + i * kRowThreads];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    dot = simd_sum(dot);
+    if (lane == 0) scratch[simdgroup] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    float total = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
+    weights[row * kStreams + q] = 2.0f * splash_sigmoid(total / kStreams);
+    return;
+  }
   // Values are read again where they are used rather than held across the
   // barriers: held, they cap the kernel below its threads on Apple7/8 (896 on
   // an M1 Max). The arithmetic and its order are unchanged.

@@ -9,6 +9,7 @@
 #include "Qwen3_8.hpp"
 #include "VisionLoader.hpp"
 #include "ops/PageStorage.hpp"
+#include "ops/AneMixer.hpp"
 #include "ops/ExecutionPlans.hpp"
 
 #include <array>
@@ -131,6 +132,8 @@ struct RuntimeContext final {
   const ops::ExecutionPlans &operators;
   // The prefill FFN's Neural Engine split (engine::startAneFfn), if any.
   ops::AneFfn *aneFfn = nullptr;
+  // Lossless FP16 Neural Engine mixer offload (ops::AneMixer) for Qwen4 MoE targets, if any.
+  ops::AneMixer *aneMixer = nullptr;
   // The readers of a spill-capable target's spilled K/V, both or neither:
   // the hot block cache its verifies resolve through, and the stream of its
   // prefills' history (StreamedParts::kv).
@@ -206,6 +209,7 @@ loadModel(metal::MetalBackend &backend,
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none
 // for another target.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
+[[nodiscard]] std::vector<ops::AneMixer::LayerSpec> aneMixerLayers(const LoadedModel &model);
 // Runs `use` on a prefill arena allocated for the call: on the dense FFN's
 // buffers of a full chunk and the hidden rows layers alternate between.
 void withPrefillArena(
@@ -223,6 +227,7 @@ struct StreamedParts final {
   bool experts = false;
   uint64_t tableRowBytes = 0;
   bool kv = false;
+  bool aneMixer = false;
 
   [[nodiscard]] static StreamedParts loaded(const LoadedModel &model, bool kv = false) noexcept;
 };

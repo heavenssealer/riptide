@@ -5,6 +5,7 @@
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMixer.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/HyperConnection.hpp"
@@ -104,7 +105,8 @@ std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows)
 std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
+                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn,
+                                                           ops::AneMixer *aneMixer) {
   std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
   const std::vector<uint32_t> offsets = indexOffsets(kv, geometry_.kvLayout.attentionLayers);
   // The inputs of the chunks' rows are written once, for their first layer.
@@ -136,6 +138,13 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     }
   }
   if (begins && !chunks.front().decode) steps_.readAhead(chunks);
+  if (aneMixer && steps.size() == ops::AneMixer::kSteps && !steps.front().decode && !layers.first &&
+      layers.end == geometry_.layers && !weights_.loop && !applications_.front()->ffn.stream && !spilled.active()) {
+    for (PrefillStep &step : steps) step.deferCombineEnd = layers.end > 0 ? layers.end - 1 : 0;
+    return addPrefillLayersAneMixer(std::span(steps), layers, *aneMixer);
+  }
+  if (steps.size() == 1 && !steps.front().decode && !layers.first && layers.end == geometry_.layers)
+    steps.front().deferCombineEnd = layers.end;
   return addPrefillLayers(std::span(steps), *this, layers);
 }
 
@@ -179,10 +188,12 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
   const bool next = index + 1 < applications_.size();
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
-  return step.decode && !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
+  return (step.decode || index < step.deferCombineEnd) && !readsStreams &&
+         (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
 
-void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
+void Qwen4ExpTarget::addPrefillPle(PrefillStep &step, const Qwen4ExpLayerWeights &layer) const {
+  if (!layer.ple) return;
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Qwen4Scratch &h = step.scratch;
   const uint32_t rows = step.rows;
@@ -192,42 +203,41 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   const auto u16Rows = [&](const metal::MetalBuffer &buffer, uint32_t begin, uint32_t count, uint32_t width) {
     return rowsOf<uint16_t>(buffer, begin, count, width);
   };
+  const Qwen4PleWeights &ple = *layer.ple;
+  const ops::NgramShape ps = ngramShape(geometry_);
+  const ops::Linear &linear = this->linear(step);
+  addPleGather(step.graph, h, rows * geometry_.pleHeads());
+  linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
+  linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
+  ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
+                               ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
+  std::vector<metal::MetalBuffer> historyIn, historyOut;
+  ops::LayoutRows layoutRows;
+  metal::MetalBuffer tree;
+  for (const QwenTargetPrefillSequence &sequence : step.sequences) {
+    historyIn.push_back(sequence.auxiliaryIn);
+    if (!step.decode) historyOut.push_back(sequence.auxiliaryOut);
+  }
+  if (const QwenTargetDecodeBuffers *d = step.decode) {
+    layoutRows = {d->step.lanes, d->step.rows, d->step.laneCap};
+    tree = d->tree;
+  } else {
+    layoutRows = promptRows(step.sequences, rows);
+  }
+  ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), historyIn,
+                                      historyOut, ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
+                                      f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows, tree);
+  for (const QwenTargetPrefillSequence &sequence : step.sequences)
+    for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
+      addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
+}
+
+void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const Qwen4Scratch &h = step.scratch;
   const Qwen4ExpLayerWeights &layer = *applications_[index];
   addLoop(step, index);
-  if (layer.ple) {
-    const Qwen4PleWeights &ple = *layer.ple;
-    const ops::NgramShape ps = ngramShape(geometry_);
-    const ops::Linear &linear = this->linear(step);
-    addPleGather(step.graph, h, rows * geometry_.pleHeads());
-    linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
-    linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
-    ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
-                                 ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
-    // Every sequence's rows after its history in one dispatch, by the step's
-    // layout: a prompt sequence's in order, writing its history after them
-    // (and a state captured inside the command the history after its row),
-    // a decode lane's each along its path of the lane's tree, whose commit
-    // writes the history after the path it accepts.
-    std::vector<metal::MetalBuffer> historyIn, historyOut;
-    ops::LayoutRows layoutRows;
-    metal::MetalBuffer tree;
-    for (const QwenTargetPrefillSequence &sequence : step.sequences) {
-      historyIn.push_back(sequence.auxiliaryIn);
-      if (!step.decode) historyOut.push_back(sequence.auxiliaryOut);
-    }
-    if (const QwenTargetDecodeBuffers *d = step.decode) {
-      layoutRows = {d->step.lanes, d->step.rows, d->step.laneCap};
-      tree = d->tree;
-    } else {
-      layoutRows = promptRows(step.sequences, rows);
-    }
-    ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), historyIn,
-                                        historyOut, ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
-                                        f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows, tree);
-    for (const QwenTargetPrefillSequence &sequence : step.sequences)
-      for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
-        addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
-  }
+  addPrefillPle(step, layer);
   std::visit(
       [&](const auto &mixer) {
         const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized,
@@ -245,6 +255,140 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       layer.mixer);
   addMix(step, layer.ffnHyper, b.normalized, true);
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
+}
+
+std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefillLayersAneMixer(std::span<PrefillStep> steps,
+                                                                         QwenPrefillLayers layers,
+                                                                         ops::AneMixer &aneMixer) const {
+  constexpr uint32_t kSteps = ops::AneMixer::kSteps;
+  const uint32_t numLayers = layers.end;
+  const bool offloadOut = aneMixer.offloadsOutput();
+  metal::CommandGraph &graph = steps[0].graph;
+
+  for (uint32_t s = 0; s < kSteps; ++s) addPrefillBegin(steps[s]);
+
+  const auto prepareMixerInput = [&](PrefillStep &step, uint32_t layerIdx, uint32_t slot) {
+    const Qwen4ExpLayerWeights &layer = *applications_[layerIdx];
+    addPrefillPle(step, layer);
+    static_cast<void>(
+        addMix(step, layer.mixerHyper, step.buffers.normalized, layerIdx && defersCombine(step, layerIdx - 1)));
+    if (geometry_.draftReadsNextMix && layerIdx) addDraftCapture(step, layerIdx - 1, step.buffers.normalized);
+    aneMixer.packInput(graph, slot, step.buffers.normalized, step.rows);
+  };
+
+  const auto runMixerCore = [&](PrefillStep &step, uint32_t layerIdx, uint32_t inSlot, uint32_t outSlot) {
+    const Qwen4ExpLayerWeights &layer = *applications_[layerIdx];
+    const ops::Linear &lin = linear(step);
+    std::visit(
+        [&](const auto &mixer) {
+          if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>) {
+            aneMixer.joinInput(graph, layerIdx, inSlot, step.buffers.normalized, step.buffers.gdnPacked,
+                               geometry_.packedGdnWidth, lin, step.rows);
+            addPrefillMixerCore(step, mixer);
+            if (offloadOut) {
+              aneMixer.packOutput(graph, outSlot, step.buffers.gdnHidden, step.rows);
+              aneMixer.launchOutput(graph, layerIdx, outSlot, step.rows);
+            } else {
+              aneMixer.joinOutput(graph, layerIdx, outSlot, step.buffers.gdnHidden, step.scratch.branch, lin,
+                                  step.buffers.linearScratch, step.rows);
+              ops::HyperConnection::addCombine(graph, step.scratch.streams, step.scratch.branch, step.scratch.weights,
+                                               hyperShape(geometry_), step.rows);
+            }
+          } else {
+            aneMixer.joinInput(graph, layerIdx, inSlot, step.buffers.normalized, step.buffers.fullPacked,
+                               geometry_.packedFullWidth, lin, step.rows);
+            const auto blocks = addPrefillQsa(step, *layer.indexer);
+            addPrefillMixerCore(step, mixer, blocks);
+            if (offloadOut) {
+              aneMixer.packOutput(graph, outSlot, step.buffers.attentionHidden, step.rows);
+              aneMixer.launchOutput(graph, layerIdx, outSlot, step.rows);
+            } else {
+              aneMixer.joinOutput(graph, layerIdx, outSlot, step.buffers.attentionHidden, step.scratch.branch, lin,
+                                  step.buffers.linearScratch, step.rows);
+              ops::HyperConnection::addCombine(graph, step.scratch.streams, step.scratch.branch, step.scratch.weights,
+                                               hyperShape(geometry_), step.rows);
+            }
+          }
+        },
+        layer.mixer);
+  };
+
+  const auto runFfnAndExperts = [&](PrefillStep &step, uint32_t layerIdx, bool combines) {
+    const Qwen4ExpLayerWeights &layer = *applications_[layerIdx];
+    static_cast<void>(addMix(step, layer.ffnHyper, step.buffers.normalized, combines));
+    ops::MoE::addRouting(graph, step.ffn, layer.ffn, *step.moe);
+    addPrefillExperts(step, layerIdx);
+  };
+
+  // Prologue: stage layer 0 weights and kick off In(0, s=0) and In(0, s=1) on ANE.
+  aneMixer.stageLayerIn(graph, 0);
+  aneMixer.stageLayerOut(graph, 0);
+  prepareMixerInput(steps[0], 0, 0);
+  aneMixer.launchInput(graph, 0, 0, steps[0].rows);
+  prepareMixerInput(steps[1], 0, 1);
+  aneMixer.launchInput(graph, 0, 1, steps[1].rows);
+
+  const uint32_t totalSubSteps = numLayers * kSteps;
+  for (uint32_t t = 0; t < totalSubSteps; ++t) {
+    const uint32_t L = t / kSteps;
+    const uint32_t s = t % kSteps;
+    const uint32_t outSlot = t & 1u;
+
+    // 1. Join In(L, s), run GDN/Attn core, launch Out(L, s) on ANE.
+    runMixerCore(steps[s], L, s, outSlot);
+
+    // 2. Stage next layer's wIn (at s=0, after In(L-1, 2) already joined at t-1)
+    //    and next layer's wOut (at s=1, after Out(L-1, 2) already joined at t-1).
+    if (s == 0 && L + 1 < numLayers) aneMixer.stageLayerIn(graph, L + 1);
+    if (s == 1 && L + 1 < numLayers) aneMixer.stageLayerOut(graph, L + 1);
+
+    // 3. Join Out(t - 1) and run its FFN + MoE on GPU (completely hides ANE Out(t) + In(t + 1)!).
+    if (t > 0) {
+      const uint32_t prevT = t - 1;
+      const uint32_t prevL = prevT / kSteps;
+      const uint32_t prevS = prevT % kSteps;
+      const uint32_t prevOutSlot = prevT & 1u;
+      if (offloadOut) {
+        aneMixer.joinOutput(graph, prevL, prevOutSlot, metal::MetalBuffer{}, steps[prevS].scratch.branch,
+                            linear(steps[prevS]), steps[prevS].buffers.linearScratch, steps[prevS].rows);
+        runFfnAndExperts(steps[prevS], prevL, true);
+      } else {
+        runFfnAndExperts(steps[prevS], prevL, false);
+      }
+    }
+
+    // 4. Prepare and launch In(t + 2) on ANE (same step as prevS for t >= 1, advancing to next layer!).
+    if (t + 2 < totalSubSteps) {
+      const uint32_t nextT = t + 2;
+      const uint32_t nextL = nextT / kSteps;
+      const uint32_t nextS = nextT % kSteps;
+      prepareMixerInput(steps[nextS], nextL, nextS);
+      aneMixer.launchInput(graph, nextL, nextS, steps[nextS].rows);
+    }
+  }
+
+  // Epilogue: finish the last step's Out + FFN + MoE and all 3 final mixes.
+  {
+    const uint32_t lastT = totalSubSteps - 1;
+    const uint32_t lastL = lastT / kSteps;
+    const uint32_t lastS = lastT % kSteps;
+    const uint32_t lastOutSlot = lastT & 1u;
+    if (offloadOut) {
+      aneMixer.joinOutput(graph, lastL, lastOutSlot, metal::MetalBuffer{}, steps[lastS].scratch.branch,
+                          linear(steps[lastS]), steps[lastS].buffers.linearScratch, steps[lastS].rows);
+      runFfnAndExperts(steps[lastS], lastL, true);
+    } else {
+      runFfnAndExperts(steps[lastS], lastL, false);
+    }
+  }
+
+  std::vector<metal::MetalBuffer> outputs;
+  outputs.reserve(kSteps);
+  for (uint32_t s = 0; s < kSteps; ++s) {
+    requireLayerPartition(steps[s].gdnLayer, steps[s].attentionLayer);
+    outputs.push_back(addPrefillEnd(steps[s]));
+  }
+  return outputs;
 }
 
 bool Qwen4ExpTarget::loops(uint32_t index) const {

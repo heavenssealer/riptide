@@ -28,7 +28,9 @@ enum class QwenFfnKind : uint8_t { Dense, SparseMoe };
 // rewrites greedily, 99.98% lie in it; without its last tiles 1.0% would not,
 // the agents' tool calls and turn ends, and a replay of the 27B's agent
 // cycles puts what they would lose at 5.5% of their tokens.
-inline constexpr ops::DraftVocabulary kQwenDraftVocabulary{148'288, 248'000};
+// Trim pure-CJK band [95744..148287] from the default draft subset; DFlashDraft::vocabulary
+// falls back automatically to the full 248,320 head whenever any token outside this range appears.
+inline constexpr ops::DraftVocabulary kQwenDraftVocabulary{95'744, 248'000};
 
 // The dimensions and tokens of a Qwen hybrid target: GDN layers, every
 // fullAttentionPeriod-th layer an attention layer instead (every layer with

@@ -664,7 +664,7 @@ RuntimeResources::RuntimeResources(
     AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-    model::VerifyRows verifyRows)
+    model::VerifyRows verifyRows, std::unique_ptr<ops::AneMixer> aneMixer)
     : persistentCache_(std::move(persistentCache)),
       backend_(std::move(backend)), readers_(std::move(readers)), model_(std::move(model)),
       operators_(std::move(operators)),
@@ -674,14 +674,20 @@ RuntimeResources::RuntimeResources(
       kvPages_(std::move(kvPages)),
       stateStorage_(std::move(stateStorage)), kvTier_(std::move(kvTier)),
       diskSpace_(std::move(diskSpace)), kvPool_(std::move(kvPool)),
-      cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
+      cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)), aneMixer_(std::move(aneMixer)),
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
       // The split serves from the start or once set up (finishAneFfn), until
       // the engine ends.
       releasableMemory_({model_.images.get(), model_.expertStore()},
-                        ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
+                        ReleasableMemory::Split{[this] {
+                                                  bool released = false;
+                                                  if (aneFfn_) released = aneFfn_->release() || released;
+                                                  if (aneMixer_) released = aneMixer_->release() || released;
+                                                  return released;
+                                                },
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();
+                                                  if (aneMixer_) aneMixer_->restore();
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
       cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
@@ -916,6 +922,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()));
   // The arenas by what streams of the model, from the geometry its target's
   // files give: whatever streams, its projections are those of its formats.
+  const auto *qwen4 = std::get_if<model::Qwen4ExpLayout>(&config.model.target);
+  const bool aneMixerAllowed =
+      config.aneFfn.enabled && qwen4 && !qwen4->looped() &&
+      qwen4->hiddenSize % 128 == 0 && qwen4->attentionWidth % 128 == 0 &&
+      !ane::unavailable().has_value() && std::getenv("SPLASH_DISABLE_ANE_MIXER") == nullptr;
   const auto planArenas = [&](const model::QwenTargetGeometry &target) {
     try {
       const auto arenas = [&](model::StreamedParts parts) {
@@ -926,9 +937,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       for (const bool table : {false, true}) {
         const uint64_t tableRowBytes = table ? streamable.tableRowBytes : 0;
         for (const bool experts : {false, true}) {
-          model::StreamedParts parts{.experts = experts && streamable.expertBytes, .tableRowBytes = tableRowBytes};
+          model::StreamedParts parts{.experts = experts && streamable.expertBytes,
+                                     .tableRowBytes = tableRowBytes,
+                                     .aneMixer = aneMixerAllowed && !(experts && streamable.expertBytes)};
           arenaBytes[experts][table] = arenas(parts);
           parts.kv = true;
+          parts.aneMixer = false;
           if (kvMaySpill) spillArenaBytes[experts][table] = arenas(parts);
         }
       }
@@ -1005,8 +1019,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // memory and where it spills.
   model::ModelMemoryPlan modelMemoryPlan, spillModelMemoryPlan;
   const auto planRuntime = [&] {
-    modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                  model::StreamedParts::loaded(loaded), lanes);
+    model::StreamedParts parts = model::StreamedParts::loaded(loaded);
+    parts.aneMixer = aneMixerAllowed && !parts.experts;
+    modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat, parts, lanes);
     if (kvMaySpill)
       spillModelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
                                                          model::StreamedParts::loaded(loaded, true), lanes);
@@ -1279,6 +1294,31 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
+    std::unique_ptr<ops::AneMixer> aneMixer;
+    if (aneMixerAllowed && !aneFfn.split && !loaded.expertStore()) {
+      const std::vector<ops::AneMixer::LayerSpec> mixerLayers = model::aneMixerLayers(loaded);
+      if (!mixerLayers.empty() && ops::AneMixer::unsupported(mixerLayers) == nullptr) {
+        try {
+          const bool splitOut = std::getenv("SPLASH_ANE_MIXER_NO_OUT") == nullptr;
+          auto candidate =
+              std::make_unique<ops::AneMixer>(*backend, operators.linear(), mixerLayers, config.cancelled, splitOut);
+          const double err = candidate->verify(operators.linear());
+          const EngineMemoryPlanResult withMixer = planMemory(candidate->allocatedBytes());
+          const uint32_t needCtx = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
+          if (withMixer.plan && (!needCtx || withMixer.plan->maximumContextTokens() >= needCtx)) {
+            aneMixer = std::move(candidate);
+            memoryPlan = std::move(*withMixer.plan);
+            logLine("Neural Engine mixer offload active (", splitOut ? "3-step full input+output" : "3-step input only",
+                    ", ", std::fixed, std::setprecision(2), 100.0 * err, "% RMS vs GPU, ",
+                    static_cast<double>(aneMixer->allocatedBytes()) / (1024.0 * 1024.0), " MiB).");
+          } else {
+            logLine("Neural Engine mixer offload skipped: memory plan cannot hold requested context beside it.");
+          }
+        } catch (const std::exception &error) {
+          logWarning("Neural Engine mixer offload unavailable (", error.what(), "); GPU runs mixer alone.");
+        }
+      }
+    }
     // What this start serves (Bootstrap): a relaunch's or the asked
     // context where the plan holds it, else the automatic context.
     const uint32_t asked = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
@@ -1417,7 +1457,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
-        std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+        std::move(historyStream), config.kvSpillAlways, config.verifyRows, std::move(aneMixer)));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1575,8 +1615,9 @@ model::RuntimeContext RuntimeResources::modelContext() {
   // A start's measured step costs stay beside the split's calibrations.
   const std::string key =
       model::stepCostsKey(model_, *kvPages_, *stateStorage_, operators_, *backend_, cacheIdentity_.buildId);
-  return {*backend_, model_, *kvPages_, *stateStorage_, operators_, aneFfn_.get(), blockCache_.get(),
-          historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
+  return {*backend_, model_, *kvPages_, *stateStorage_, operators_, aneFfn_.get(), aneMixer_.get(),
+          blockCache_.get(), historyStream_.get(), verifyRows_,
+          [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
           memoryPlan_.breakdown().maximumBatchWidth};
@@ -1654,7 +1695,8 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
     report.spilledKvTableBytes += staging.tableBytes;
   }
   report.stateStagingBytes = modelMemory.stateStagingBytes;
-  report.aneFfnBytes = aneFfn_ ? aneFfn_->allocatedBytes() : 0;
+  report.aneFfnBytes =
+      (aneFfn_ ? aneFfn_->allocatedBytes() : 0) + (aneMixer_ ? aneMixer_->allocatedBytes() : 0);
   if (const auto table = streamedTableStats()) report.streamedTableBytes = table->cacheBytes;
   // Optional warmup may end with a rolled-back allocation and no subsequent
   // command. Refresh the current counts after that rollback; peaks stay intact.

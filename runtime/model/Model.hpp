@@ -31,6 +31,7 @@ class MetalBuffer;
 } // namespace metal
 namespace ops {
 class AneFfn;
+class AneMixer;
 struct PrefillFfnBuffers;
 } // namespace ops
 
@@ -1073,6 +1074,7 @@ public:
   // (commandLimits()); none for the GPU alone. A runtime without a dense
   // target's prefill ignores it.
   virtual void setAneFfn(ops::AneFfn *split) { static_cast<void>(split); }
+  virtual void setAneMixer(ops::AneMixer *mixer) { static_cast<void>(mixer); }
   // Runs `use` between commands on the runtime's own prefill buffers of a
   // dense FFN and the hidden rows its layers alternate between, which `use`
   // may overwrite: the split's set-up. Throws for a runtime without them.

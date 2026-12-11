@@ -131,6 +131,9 @@ struct RuntimeGeometry final {
     if (parts.experts) result.target.moeInt8Experts = false;
     if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
+    } else if (parts.aneMixer) {
+      result.prefillChunks = ops::AneMixer::kSteps;
+      result.prefillChunkRows = ops::AneMixer::kMaxFunctionRows;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
       result.prefillChunks = 2;
       result.prefillChunkRows = kPrefillRows / 2;
@@ -177,8 +180,12 @@ struct RuntimeGeometry final {
 // of one lane streamed (KvHistoryStream) where K/V spills, none where it
 // stays in memory; whether its experts stream; and in one attention layer
 // the pairs of a full chunk at the end of the native window.
-[[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t aneFfnRows) noexcept {
-  return {.commandRows = geometry.prefillChunks * geometry.prefillChunkRows,
+[[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t aneFfnRows,
+                                                 bool aneMixer = false) noexcept {
+  const uint32_t rawRows = geometry.prefillChunks * geometry.prefillChunkRows;
+  const uint32_t commandRows =
+      (geometry.streamedExperts || (geometry.spilledKv && !aneMixer)) ? rawRows : std::min(rawRows, kPrefillRows);
+  return {.commandRows = commandRows,
           .layers = geometry.target.layers,
           .maximumPasses = aneFfnRows ? 1u : geometry.target.layers,
           .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,

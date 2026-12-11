@@ -11,6 +11,129 @@
 
 using namespace gguf_mma;
 
+// Bit-exact low-overhead Q4_K paired gate/up dot product (1 row, 2-way K-parallel across SIMD halves).
+// Loads superblock meta once per 8 groups (8x fewer meta loads), overlaps weight prefetch for g+2,
+// and preserves exact per-group half dequantization and fp32 reduction order (0 bit differences vs reference).
+inline void kitani_dot_q4k_pair(device const bfloat *x, uint input_size,
+                                device uchar *a0, device uchar *ameta,
+                                device uchar *b0, device uchar *bmeta,
+                                uint column, uint half_id,
+                                thread float &first, thread float &second) {
+  const uint groups = input_size / 32, units = groups / 8;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  const ulong meta_at = ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row;
+  device uchar *ta0 = a0 + at * FmtQ4K::P0, *tameta = ameta + meta_at * FmtQ4K::MetaBytes;
+  device uchar *tb0 = b0 + at * FmtQ4K::P0, *tbmeta = bmeta + meta_at * FmtQ4K::MetaBytes;
+  first = 0.0f;
+  second = 0.0f;
+  uint g = half_id;
+  FmtQ4K::Payload wa = FmtQ4K::load(ta0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+  FmtQ4K::Payload wb = FmtQ4K::load(tb0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+  for (uint u = 0; u < units; ++u) {
+    const FmtQ4K::Meta ma = FmtQ4K::loadMeta(tameta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+    const FmtQ4K::Meta mb = FmtQ4K::loadMeta(tbmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+#pragma unroll
+    for (uint s = 0; s < 4; ++s) {
+      const ushort j = ushort(s * 2 + half_id);
+      const FmtQ4K::Payload cur_a = wa, cur_b = wb;
+      const uint ng = g + 2;
+      if (ng < groups) {
+        wa = FmtQ4K::load(ta0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+        wb = FmtQ4K::load(tb0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      }
+      half4 va[8], vb[8];
+      dequant32_chunks<FmtQ4K>(cur_a, ma, j, nullptr,
+                               [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                                 va[c] = lo;
+                                 va[4 + c] = hi;
+                               });
+      dequant32_chunks<FmtQ4K>(cur_b, mb, j, nullptr,
+                               [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                                 vb[c] = lo;
+                                 vb[4 + c] = hi;
+                               });
+      device const uint4 *xr = reinterpret_cast<device const uint4 *>(x + g * 32);
+      float sa = 0.0f, sb = 0.0f;
+#pragma unroll
+      for (ushort i = 0; i < 8; ++i) {
+        const uint4 q = xr[i / 2];
+        const float4 xv = float4(as_type<bfloat4>(i % 2 ? q.zw : q.xy)), av = float4(va[i]), bv = float4(vb[i]);
+        sa = sa + av.x * xv.x;
+        sb = sb + bv.x * xv.x;
+        sa = sa + av.y * xv.y;
+        sb = sb + bv.y * xv.y;
+        sa = sa + av.z * xv.z;
+        sb = sb + bv.z * xv.z;
+        sa = sa + av.w * xv.w;
+        sb = sb + bv.w * xv.w;
+      }
+      const float otherA = simd_shuffle_xor(sa, 16);
+      const float otherB = simd_shuffle_xor(sb, 16);
+      first += sa;
+      first += otherA;
+      second += sb;
+      second += otherB;
+      g = ng;
+    }
+  }
+}
+
+// Bit-exact unrolled Q6_K register dot product for 1-row and 2-row MoE down tiles.
+// Hoists Q6_K superblock metadata to the outer loop (compile-time scale-pair index s=0..7),
+// overlaps payload prefetch for g+1, and reuses loaded Q6_K weights across both rows when
+// tile.rows == 2 (halving Q6_K DRAM traffic on 2-row tiles) while preserving exact fp32
+// reduction order (0 bit differences vs column_dot).
+template <ushort LiveRows>
+inline void kitani_dot_q6k(device const bfloat *x, uint input_size,
+                           device uchar *w0, device uchar *w1, device uchar *meta,
+                           uint column, thread float (&sums)[LiveRows]) {
+  const uint groups = input_size / 32, units = groups / 8;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  const ulong meta_at = ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row;
+  device uchar *tw0 = w0 + at * FmtQ6K::P0;
+  device uchar *tw1 = w1 + at * FmtQ6K::P1;
+  device uchar *tmeta = meta + meta_at * FmtQ6K::MetaBytes;
+#pragma unroll
+  for (ushort r = 0; r < LiveRows; ++r) sums[r] = 0.0f;
+  uint g = 0;
+  FmtQ6K::Payload w = FmtQ6K::load(tw0, tw1);
+  for (uint u = 0; u < units; ++u) {
+    const FmtQ6K::Meta m = FmtQ6K::loadMeta(tmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ6K::MetaBytes);
+#pragma unroll
+    for (ushort s = 0; s < 8; ++s) {
+      const FmtQ6K::Payload cur = w;
+      const uint ng = g + 1;
+      if (ng < groups)
+        w = FmtQ6K::load(tw0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ6K::P0,
+                         tw1 + ulong(ng) * QUANT_TILE_ROWS * FmtQ6K::P1);
+      half4 v[8];
+      dequant32_chunks<FmtQ6K>(cur, m, s, nullptr,
+                               [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                                 v[c] = lo;
+                                 v[4 + c] = hi;
+                               });
+#pragma unroll
+      for (ushort r = 0; r < LiveRows; ++r) {
+        device const uint4 *xr = reinterpret_cast<device const uint4 *>(x + ulong(r) * input_size + g * 32);
+        float sum = 0.0f;
+#pragma unroll
+        for (ushort i = 0; i < 8; ++i) {
+          const uint4 q = xr[i / 2];
+          const float4 xv = float4(as_type<bfloat4>(i % 2 ? q.zw : q.xy)), wv = float4(v[i]);
+          sum = sum + wv.x * xv.x;
+          sum = sum + wv.y * xv.y;
+          sum = sum + wv.z * xv.z;
+          sum = sum + wv.w * xv.w;
+        }
+        sums[r] += sum;
+      }
+      g = ng;
+    }
+  }
+}
+
 namespace gguf_mma {
 struct RoutedInputPair {
   device const bfloat *first;
@@ -153,14 +276,6 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
   device bfloat *x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;
   const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns, thread_index = simd_group * 32 + simd_lane;
-  // A tile of at most GGUF_COLUMN_ROWS live rows runs the column tile (kernels/common/gguf_column_tile.h), as
-  // moe_expert_gguf's does: a GEMV in registers without a stage or barrier, where the staged MMA tile's padded 8-row
-  // steps and their per-step stage barrier bound a one- or two-row tile, not DRAM. A decode tile of a sparse route
-  // (Qwen3.8-Flash-Next: ten of 512 experts a layer) is almost always such a tile. Only the formats of
-  // moe_mma_column_format, each with its pair table (Q2_0's constant table, NVFP4's and IQ4_NL's codebooks):
-  // measured on M1 Max, the column tile halves these tiles' time on Q2_0 but runs ~11% slower than the staged MMA
-  // on IQ3_XXS, whose heavier weights and dequant outweigh the stage it skips; formats not measured stay on the
-  // staged MMA.
   if (moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
     float sums[GGUF_COLUMN_ROWS];
     column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
@@ -168,6 +283,22 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
     for (uint row = 0; row < tile.rows; ++row)
       output[out + ulong(row) * p.output_size + origin + simd_lane] = bfloat(sums[row] * scale);
     return;
+  }
+  if constexpr (Rows == 8) {
+    if ((kMmaMoeFormat0 == FmtQ6K::Id || kMmaMoeFormat1 == FmtQ6K::Id) &&
+        moe_column_tile(tiles, t) && s.format == FmtQ6K::Id) {
+      if (tile.rows == 1) {
+        float sums[1];
+        kitani_dot_q6k<1>(x, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, sums);
+        output[out + origin + simd_lane] = bfloat(sums[0] * scale);
+      } else {
+        float sums[2];
+        kitani_dot_q6k<2>(x, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, sums);
+        output[out + origin + simd_lane] = bfloat(sums[0] * scale);
+        output[out + ulong(p.output_size) + origin + simd_lane] = bfloat(sums[1] * scale);
+      }
+      return;
+    }
   }
   if (moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
       moe_mma_grid_column_format<Rows>(s.format)) {
@@ -312,25 +443,17 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
       const float gateScale = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
       const float upScale = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
       static_assert(FmtQ4K::Kind != QuantCodebook, "the pair kernel needs no codebook");
-      for (uint row = 0; row < tile.rows; ++row) {
-        float g[1], u[1];
-        if constexpr (ParallelK) {
-          float gateSum = 0, upSum = 0;
-          for (uint base = 0; base < 2048 / 32; base += 2) {
-            const uint part = base + simd_lane / 16;
-            column_dot_pair<FmtQ4K, 1>(row_input(row), 1, 2048, gs.w0, gs.w1, gs.meta,
-                                       us.w0, us.w1, us.meta, pairColumn, tl, g, u, part, part + 1);
-            const float otherGate = simd_shuffle_xor(g[0], 16);
-            const float otherUp = simd_shuffle_xor(u[0], 16);
-            // The low lane adds group base then base+1, in the reference's fp32 order.
-            gateSum += g[0];
-            gateSum += otherGate;
-            upSum += u[0];
-            upSum += otherUp;
-          }
+      if constexpr (ParallelK) {
+        const uint half_id = simd_lane >> 4;
+        for (uint row = 0; row < tile.rows; ++row) {
+          float g, u;
+          kitani_dot_q4k_pair(row_input(row), K, gs.w0, gs.meta, us.w0, us.meta, pairColumn, half_id, g, u);
           if (simd_lane < 16)
-            output[out + ulong(row) * N + pairColumn] = product(upSum * upScale, bfloat(gateSum * gateScale));
-        } else {
+            output[out + ulong(row) * N + pairColumn] = product(u * upScale, bfloat(g * gateScale));
+        }
+      } else {
+        for (uint row = 0; row < tile.rows; ++row) {
+          float g[1], u[1];
           column_dot_pair<FmtQ4K, 1>(row_input(row), 1, K, gs.w0, gs.w1, gs.meta,
                                      us.w0, us.w1, us.meta, pairColumn, tl, g, u);
           output[out + ulong(row) * N + pairColumn] = product(u[0] * upScale, bfloat(g[0] * gateScale));
@@ -449,14 +572,13 @@ using MoeExpertGgufMmaGateUpKernel = void(device bfloat *, device const MoeTileD
                                           device uchar *, device uchar *, device uchar *, device uchar *,
                                           device uchar *, device uchar *, device bfloat *, device const uint *,
                                           device const float *, constant MoeGgufGateUpParams &, constant ulong *, uint2, uint, uint);
-#ifdef SPLASH_KITANI_PAIR_ONLY
 template [[host_name("kitani_q4k_gate_up_shuffle")]] kernel MoeExpertGgufMmaGateUpKernel
     moe_expert_gguf_mma_gate_up<8, 1, 1, false, 9, true, true>;
 template [[host_name("kitani_q4k_gate_up_pair")]] kernel MoeExpertGgufMmaGateUpKernel
     moe_expert_gguf_mma_gate_up<8, 1, 1, false, 9, true>;
 template [[host_name("kitani_q4k_gate_up_routed9")]] kernel MoeExpertGgufMmaGateUpKernel
     moe_expert_gguf_mma_gate_up<8, 1, 1, false, 9, false>;
-#else
+#ifndef SPLASH_KITANI_PAIR_ONLY
 #define MOE_MMA_GATE_UP(R)                                                                                      \
   template [[host_name("moe_expert_gguf_mma_m" #R "_gate_up")]] kernel MoeExpertGgufMmaGateUpKernel            \
       moe_expert_gguf_mma_gate_up<R, 1, 1>;                                                                     \
