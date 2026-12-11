@@ -192,7 +192,10 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
     const char *option = std::getenv("SPLASH_M1_SHUFFLE_Q4K");
     return !option || std::string_view(option) != "0";
   }();
-  const std::string gateKernel = kitani
+  const bool kitaniQ80 = kitani && gate.routed.formatId == GGUF_FMT_Q80;
+  const std::string gateKernel = kitaniQ80
+      ? "kitani_q80_gate_up_shuffle"
+      : kitani
       ? (shuffleQ4K ? "kitani_q4k_gate_up_shuffle" : pairedQ4K ? "kitani_q4k_gate_up_pair" : "kitani_q4k_gate_up_routed9")
       : kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : "");
   graph.add(gateKernel,
@@ -201,15 +204,19 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                                 up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
                                 plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
             {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-  graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
+  if (!kitaniQ80)
+    graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
   const bool kitaniDownQ4K = kitani && mma && plan.tileRows() == 8 && downPartitions == 1 &&
                              down.routed.formatId == GGUF_FMT_Q4K && down.shared.formatId == GGUF_FMT_Q4K;
   const bool kitaniDownQ6K = kitani && mma && plan.tileRows() == 8 && downPartitions == 1 &&
                              down.routed.formatId == GGUF_FMT_Q6K && down.shared.formatId == GGUF_FMT_Q6K;
+  const bool kitaniDownQ80 = kitani && mma && plan.tileRows() == 8 && downPartitions == 1 &&
+                             down.routed.formatId == GGUF_FMT_Q80 && down.shared.formatId == GGUF_FMT_Q80;
   const std::string downKernel = kitaniDownQ4K ? "kitani_down_q4k_m8"
                                : kitaniDownQ6K ? "kitani_down_q6k_m8"
+                               : kitaniDownQ80 ? "kitani_down_q80_m8"
                                                : kernel(downPartitions) + "_down" + slices;
   graph.add(downKernel,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
@@ -217,7 +224,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
             MoeGgufExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
                                 floorSlots, chunkSlots, range},
             {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  if (!kitaniDownQ4K && !kitaniDownQ6K)
+  if (!kitaniDownQ4K && !kitaniDownQ6K && !kitaniDownQ80)
     graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
   graph.addresses(weights.chunks.planes());
 }
@@ -260,7 +267,15 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) 
   const uint32_t gf = shape.sharedSlices ? weights.gate.shared.formatId : weights.gate.routed.formatId;
   const uint32_t uf = shape.sharedSlices ? weights.up.shared.formatId : weights.up.routed.formatId;
   const std::array formats{weights.gate.routed.formatId, gf, weights.up.routed.formatId, uf};
-  const bool split = mma && std::ranges::all_of(formats, [&](uint32_t f) {
+  static const bool q80Moe = [] {
+    const char *v = std::getenv("SPLASH_Q80_MOE");
+    return !v || std::string_view(v) != "0";
+  }();
+  const bool kitaniQ80 = q80Moe && !weights.stream && !plan.configuration().int8Passes &&
+                         plan.configuration().directQ4K && !shape.gateSoftcap && shape.sharedGate &&
+                         shape.sharedSlices == 1 && shape.routesPerToken() == 9 && mma && plan.tileRows() == 8 &&
+                         std::ranges::all_of(formats, [](uint32_t f) { return f == GGUF_FMT_Q80; });
+  const bool split = mma && !kitaniQ80 && std::ranges::all_of(formats, [&](uint32_t f) {
     return moe_mma_split_format(f, plan.tileRows());
   });
   return {plan.rows(),
@@ -425,11 +440,17 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
   } else {
     const MoeShape shape = plan.shape();
     // The routed kernel gathers the same bf16 inputs in registers and uses the same column/MMA
-    // reduction for Q4_K. Skip the per-layer write and read of one full hidden row per route.
+    // reduction for Q4_K and Q8_0. Skip the per-layer write and read of one full hidden row per route.
+    const bool sameQ4K = weights.gate.routed.formatId == GGUF_FMT_Q4K && weights.up.routed.formatId == GGUF_FMT_Q4K &&
+                         weights.gate.shared.formatId == GGUF_FMT_Q4K && weights.up.shared.formatId == GGUF_FMT_Q4K;
+    static const bool q80Moe = [] {
+      const char *v = std::getenv("SPLASH_Q80_MOE");
+      return !v || std::string_view(v) != "0";
+    }();
+    const bool sameQ80 = q80Moe && weights.gate.routed.formatId == GGUF_FMT_Q80 && weights.up.routed.formatId == GGUF_FMT_Q80 &&
+                         weights.gate.shared.formatId == GGUF_FMT_Q80 && weights.up.shared.formatId == GGUF_FMT_Q80;
     const bool kitani = plan.configuration().directQ4K && !shape.gateSoftcap && shape.sharedGate &&
-                        shape.sharedSlices == 1 && shape.routesPerToken() == 9 &&
-                        weights.gate.routed.formatId == GGUF_FMT_Q4K && weights.up.routed.formatId == GGUF_FMT_Q4K &&
-                        weights.gate.shared.formatId == GGUF_FMT_Q4K && weights.up.shared.formatId == GGUF_FMT_Q4K;
+                        shape.sharedSlices == 1 && shape.routesPerToken() == 9 && (sameQ4K || sameQ80);
     const bool inkling = shape.gateSoftcap && !shape.sharedSlices && shape.routesPerToken() == 8 &&
                          weights.gate.routed.formatId == GGUF_FMT_NVFP4 && weights.up.routed.formatId == GGUF_FMT_NVFP4;
     const bool direct = plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 && (kitani || inkling);

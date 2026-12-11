@@ -848,6 +848,395 @@ kernel void kitani_down_m8(device bfloat *input [[buffer(0)]], device const MoeT
 template [[host_name("kitani_down_q4k_m8")]] kernel MoeExpertGgufMmaDownKernel kitani_down_m8<false>;
 template [[host_name("kitani_down_q6k_m8")]] kernel MoeExpertGgufMmaDownKernel kitani_down_m8<true>;
 
+// Ultra-lean exact Q8_0 K-parallel paired gate/up dot products (0 B TGEM) for MoE gate/up column tiles.
+// Q8_0 stores 32 signed int8 weights + 1 half scale per group (zero offset, zero bit unpacking).
+inline void kitani_dot_q80_pair(device const bfloat *x, uint input_size,
+                                device uchar *a0, device uchar *ameta,
+                                device uchar *b0, device uchar *bmeta,
+                                uint column, uint half_id,
+                                thread float &first, thread float &second) {
+  const uint groups = input_size / 32;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  device uchar *ta0 = a0 + at * FmtQ80::P0, *tameta = ameta + at * FmtQ80::MetaBytes;
+  device uchar *tb0 = b0 + at * FmtQ80::P0, *tbmeta = bmeta + at * FmtQ80::MetaBytes;
+  first = 0.0f;
+  second = 0.0f;
+  uint g = half_id;
+  FmtQ80::Payload wa = FmtQ80::load(ta0 + ulong(g) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+  FmtQ80::Payload wb = FmtQ80::load(tb0 + ulong(g) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+  for (; g < groups; g += 2) {
+    const FmtQ80::Payload cur_a = wa, cur_b = wb;
+    const uint ng = g + 2;
+    if (ng < groups) {
+      wa = FmtQ80::load(ta0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+      wb = FmtQ80::load(tb0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+    }
+    device const uint2 *xr = reinterpret_cast<device const uint2 *>(x + g * 32);
+    float sa = 0.0f, sb = 0.0f;
+#pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+      const uint2 lo_raw = xr[c], hi_raw = xr[4 + c];
+      const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
+      const float2 x1 = float2(as_type<bfloat2>(lo_raw.y));
+      const float2 x2 = float2(as_type<bfloat2>(hi_raw.x));
+      const float2 x3 = float2(as_type<bfloat2>(hi_raw.y));
+      const uint2 va = FmtQ80::chunk(cur_a, c);
+      const float4 a01 = float4(as_type<char4>(va.x));
+      const float4 a23 = float4(as_type<char4>(va.y));
+      sa += a01.x * x0.x + a01.y * x0.y + a01.z * x1.x + a01.w * x1.y +
+            a23.x * x2.x + a23.y * x2.y + a23.z * x3.x + a23.w * x3.y;
+      const uint2 vb = FmtQ80::chunk(cur_b, c);
+      const float4 b01 = float4(as_type<char4>(vb.x));
+      const float4 b23 = float4(as_type<char4>(vb.y));
+      sb += b01.x * x0.x + b01.y * x0.y + b01.z * x1.x + b01.w * x1.y +
+            b23.x * x2.x + b23.y * x2.y + b23.z * x3.x + b23.w * x3.y;
+    }
+    const float da = float(as_type<half>(FmtQ80::loadMeta(tameta + ulong(g) * QUANT_TILE_ROWS * FmtQ80::MetaBytes)));
+    const float db = float(as_type<half>(FmtQ80::loadMeta(tbmeta + ulong(g) * QUANT_TILE_ROWS * FmtQ80::MetaBytes)));
+    first += da * sa;
+    second += db * sb;
+  }
+  first += simd_shuffle_xor(first, 16);
+  second += simd_shuffle_xor(second, 16);
+}
+
+inline void kitani_dot_q80_pair2(device const bfloat *x0_ptr, device const bfloat *x1_ptr,
+                                 uint input_size,
+                                 device uchar *a0, device uchar *ameta,
+                                 device uchar *b0, device uchar *bmeta,
+                                 uint column, uint half_id,
+                                 thread float &first0, thread float &second0,
+                                 thread float &first1, thread float &second1) {
+  const uint groups = input_size / 32;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  device uchar *ta0 = a0 + at * FmtQ80::P0, *tameta = ameta + at * FmtQ80::MetaBytes;
+  device uchar *tb0 = b0 + at * FmtQ80::P0, *tbmeta = bmeta + at * FmtQ80::MetaBytes;
+  first0 = 0.0f; second0 = 0.0f;
+  first1 = 0.0f; second1 = 0.0f;
+  uint g = half_id;
+  FmtQ80::Payload wa = FmtQ80::load(ta0 + ulong(g) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+  FmtQ80::Payload wb = FmtQ80::load(tb0 + ulong(g) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+  for (; g < groups; g += 2) {
+    const FmtQ80::Payload cur_a = wa, cur_b = wb;
+    const uint ng = g + 2;
+    if (ng < groups) {
+      wa = FmtQ80::load(ta0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+      wb = FmtQ80::load(tb0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+    }
+    device const uint2 *xr0 = reinterpret_cast<device const uint2 *>(x0_ptr + g * 32);
+    device const uint2 *xr1 = reinterpret_cast<device const uint2 *>(x1_ptr + g * 32);
+    float sa0 = 0.0f, sb0 = 0.0f, sa1 = 0.0f, sb1 = 0.0f;
+#pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+      const uint2 va = FmtQ80::chunk(cur_a, c);
+      const float4 a01 = float4(as_type<char4>(va.x));
+      const float4 a23 = float4(as_type<char4>(va.y));
+      const uint2 vb = FmtQ80::chunk(cur_b, c);
+      const float4 b01 = float4(as_type<char4>(vb.x));
+      const float4 b23 = float4(as_type<char4>(vb.y));
+      {
+        const uint2 lo_raw = xr0[c], hi_raw = xr0[4 + c];
+        const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
+        const float2 x1 = float2(as_type<bfloat2>(lo_raw.y));
+        const float2 x2 = float2(as_type<bfloat2>(hi_raw.x));
+        const float2 x3 = float2(as_type<bfloat2>(hi_raw.y));
+        sa0 += a01.x * x0.x + a01.y * x0.y + a01.z * x1.x + a01.w * x1.y +
+               a23.x * x2.x + a23.y * x2.y + a23.z * x3.x + a23.w * x3.y;
+        sb0 += b01.x * x0.x + b01.y * x0.y + b01.z * x1.x + b01.w * x1.y +
+               b23.x * x2.x + b23.y * x2.y + b23.z * x3.x + b23.w * x3.y;
+      }
+      {
+        const uint2 lo_raw = xr1[c], hi_raw = xr1[4 + c];
+        const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
+        const float2 x1 = float2(as_type<bfloat2>(lo_raw.y));
+        const float2 x2 = float2(as_type<bfloat2>(hi_raw.x));
+        const float2 x3 = float2(as_type<bfloat2>(hi_raw.y));
+        sa1 += a01.x * x0.x + a01.y * x0.y + a01.z * x1.x + a01.w * x1.y +
+               a23.x * x2.x + a23.y * x2.y + a23.z * x3.x + a23.w * x3.y;
+        sb1 += b01.x * x0.x + b01.y * x0.y + b01.z * x1.x + b01.w * x1.y +
+               b23.x * x2.x + b23.y * x2.y + b23.z * x3.x + b23.w * x3.y;
+      }
+    }
+    const float da = float(as_type<half>(FmtQ80::loadMeta(tameta + ulong(g) * QUANT_TILE_ROWS * FmtQ80::MetaBytes)));
+    const float db = float(as_type<half>(FmtQ80::loadMeta(tbmeta + ulong(g) * QUANT_TILE_ROWS * FmtQ80::MetaBytes)));
+    first0 += da * sa0;
+    second0 += db * sb0;
+    first1 += da * sa1;
+    second1 += db * sb1;
+  }
+  first0 += simd_shuffle_xor(first0, 16);
+  second0 += simd_shuffle_xor(second0, 16);
+  first1 += simd_shuffle_xor(first1, 16);
+  second1 += simd_shuffle_xor(second1, 16);
+}
+
+inline float kitani_dot_q80_1(device const bfloat *x, uint input_size,
+                              device uchar *w0, device uchar *meta, uint column) {
+  const uint groups = input_size / 32;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  device uchar *tw0 = w0 + at * FmtQ80::P0, *tmeta = meta + at * FmtQ80::MetaBytes;
+  float total = 0.0f;
+  FmtQ80::Payload w = FmtQ80::load(tw0, nullptr);
+  for (uint g = 0; g < groups; ++g) {
+    const FmtQ80::Payload cur = w;
+    if (g + 1 < groups)
+      w = FmtQ80::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+    device const uint2 *xr = reinterpret_cast<device const uint2 *>(x + g * 32);
+    float sq = 0.0f;
+#pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+      const uint2 lo_raw = xr[c], hi_raw = xr[4 + c];
+      const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
+      const float2 x1 = float2(as_type<bfloat2>(lo_raw.y));
+      const float2 x2 = float2(as_type<bfloat2>(hi_raw.x));
+      const float2 x3 = float2(as_type<bfloat2>(hi_raw.y));
+      const uint2 v = FmtQ80::chunk(cur, c);
+      const float4 w01 = float4(as_type<char4>(v.x));
+      const float4 w23 = float4(as_type<char4>(v.y));
+      sq += w01.x * x0.x + w01.y * x0.y + w01.z * x1.x + w01.w * x1.y +
+            w23.x * x2.x + w23.y * x2.y + w23.z * x3.x + w23.w * x3.y;
+    }
+    const float d = float(as_type<half>(FmtQ80::loadMeta(tmeta + ulong(g) * QUANT_TILE_ROWS * FmtQ80::MetaBytes)));
+    total += d * sq;
+  }
+  return total;
+}
+
+inline void kitani_dot_q80_2(device const bfloat *x0_ptr, device const bfloat *x1_ptr, uint input_size,
+                             device uchar *w0, device uchar *meta, uint column,
+                             thread float &out0, thread float &out1) {
+  const uint groups = input_size / 32;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  device uchar *tw0 = w0 + at * FmtQ80::P0, *tmeta = meta + at * FmtQ80::MetaBytes;
+  out0 = 0.0f; out1 = 0.0f;
+  FmtQ80::Payload w = FmtQ80::load(tw0, nullptr);
+  for (uint g = 0; g < groups; ++g) {
+    const FmtQ80::Payload cur = w;
+    if (g + 1 < groups)
+      w = FmtQ80::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);
+    device const uint2 *xr0 = reinterpret_cast<device const uint2 *>(x0_ptr + g * 32);
+    device const uint2 *xr1 = reinterpret_cast<device const uint2 *>(x1_ptr + g * 32);
+    float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+      const uint2 v = FmtQ80::chunk(cur, c);
+      const float4 w01 = float4(as_type<char4>(v.x));
+      const float4 w23 = float4(as_type<char4>(v.y));
+      {
+        const uint2 lo_raw = xr0[c], hi_raw = xr0[4 + c];
+        const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
+        const float2 x1 = float2(as_type<bfloat2>(lo_raw.y));
+        const float2 x2 = float2(as_type<bfloat2>(hi_raw.x));
+        const float2 x3 = float2(as_type<bfloat2>(hi_raw.y));
+        s0 += w01.x * x0.x + w01.y * x0.y + w01.z * x1.x + w01.w * x1.y +
+              w23.x * x2.x + w23.y * x2.y + w23.z * x3.x + w23.w * x3.y;
+      }
+      {
+        const uint2 lo_raw = xr1[c], hi_raw = xr1[4 + c];
+        const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
+        const float2 x1 = float2(as_type<bfloat2>(lo_raw.y));
+        const float2 x2 = float2(as_type<bfloat2>(hi_raw.x));
+        const float2 x3 = float2(as_type<bfloat2>(hi_raw.y));
+        s1 += w01.x * x0.x + w01.y * x0.y + w01.z * x1.x + w01.w * x1.y +
+              w23.x * x2.x + w23.y * x2.y + w23.z * x3.x + w23.w * x3.y;
+      }
+    }
+    const float d = float(as_type<half>(FmtQ80::loadMeta(tmeta + ulong(g) * QUANT_TILE_ROWS * FmtQ80::MetaBytes)));
+    out0 += d * s0;
+    out1 += d * s1;
+  }
+}
+
+// Zero-TGEM, zero-barrier exact Q8_0 8-row register MMA (FM=1, FN=4 = 32 cols).
+inline void kitani_mma_q80(device const bfloat *row0, device const bfloat *row1,
+                           device uchar *w0, device uchar *meta,
+                           uint input_size, uint origin, uint lane,
+                           thread float2 (&acc)[FN][1]) {
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint groups = input_size / 32;
+  const uint plane_tile = origin / QUANT_TILE_ROWS;
+  const uint base_row = origin % QUANT_TILE_ROWS + l.fm;
+  const uint c_w = l.fn >> 1;
+  const uint c_x = l.fm >> 1;
+  const uint e_x = l.fm & 1;
+  device uchar *base_w0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + base_row) * FmtQ80::P0 + 8 * c_w;
+  device uchar *base_m = meta + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + base_row) * FmtQ80::MetaBytes;
+  for (uint g = 0; g < groups; ++g) {
+    const uint xoff = g * 32 + 4 * c_x;
+    const uint2 v0_lo = *reinterpret_cast<device const uint2 *>(row0 + xoff);
+    const uint2 v0_hi = *reinterpret_cast<device const uint2 *>(row0 + xoff + 16);
+    const uint2 v1_lo = *reinterpret_cast<device const uint2 *>(row1 + xoff);
+    const uint2 v1_hi = *reinterpret_cast<device const uint2 *>(row1 + xoff + 16);
+    simdgroup_float8x8 B0, B1, B2, B3;
+    sgmatrix::te(B0) = float2(bf16_at(v0_lo, e_x), bf16_at(v1_lo, e_x));
+    sgmatrix::te(B1) = float2(bf16_at(v0_lo, 2 + e_x), bf16_at(v1_lo, 2 + e_x));
+    sgmatrix::te(B2) = float2(bf16_at(v0_hi, e_x), bf16_at(v1_hi, e_x));
+    sgmatrix::te(B3) = float2(bf16_at(v0_hi, 2 + e_x), bf16_at(v1_hi, 2 + e_x));
+    const ulong w_g = ulong(g) * QUANT_TILE_ROWS * FmtQ80::P0;
+    const ulong m_g = ulong(g) * QUANT_TILE_ROWS * FmtQ80::MetaBytes;
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+      const uint2 ch = *reinterpret_cast<device const uint2 *>(base_w0 + w_g + ulong(8 * i) * FmtQ80::P0);
+      float2 sq = float2(0.0f);
+      {
+        simdgroup_half8x8 A; simdgroup_float8x8 C, D;
+        sgmatrix::te(A) = half2(as_type<char2>(ushort(ch.x)));
+        sgmatrix::te(C) = sq;
+        simdgroup_multiply_accumulate(D, A, B0, C);
+        sq = sgmatrix::te(D);
+      }
+      {
+        simdgroup_half8x8 A; simdgroup_float8x8 C, D;
+        sgmatrix::te(A) = half2(as_type<char2>(ushort(ch.x >> 16)));
+        sgmatrix::te(C) = sq;
+        simdgroup_multiply_accumulate(D, A, B1, C);
+        sq = sgmatrix::te(D);
+      }
+      {
+        simdgroup_half8x8 A; simdgroup_float8x8 C, D;
+        sgmatrix::te(A) = half2(as_type<char2>(ushort(ch.y)));
+        sgmatrix::te(C) = sq;
+        simdgroup_multiply_accumulate(D, A, B2, C);
+        sq = sgmatrix::te(D);
+      }
+      {
+        simdgroup_half8x8 A; simdgroup_float8x8 C, D;
+        sgmatrix::te(A) = half2(as_type<char2>(ushort(ch.y >> 16)));
+        sgmatrix::te(C) = sq;
+        simdgroup_multiply_accumulate(D, A, B3, C);
+        sq = sgmatrix::te(D);
+      }
+      const float d = float(as_type<half>(FmtQ80::loadMeta(base_m + m_g + ulong(8 * i) * FmtQ80::MetaBytes)));
+      acc[i][0] += d * sq;
+    }
+  }
+}
+
+// Pure Q8_0 MoE down kernel (0 B TGEM, 1/2-row column reuse + 0-TGEM 8-row MMA).
+kernel void kitani_down_q80_m8(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+                               device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
+                               device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
+                               device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
+                               device const float *expert_scales [[buffer(8)]],
+                               constant MoeGgufExpertParams &p [[buffer(9)]], constant ulong *chunks [[buffer(10)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint simd_lane [[thread_index_in_simdgroup]],
+                               uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const MoeGgufSegment s =
+      moe_gguf_segment<1>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
+                          slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
+  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 2);
+  device const bfloat *x = input + ulong(tile.first_row) * p.input_size;
+  const ulong out = ulong(tile.first_row) * p.output_size;
+  const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns;
+  if (tile.rows == 1) {
+    const float sum = kitani_dot_q80_1(x, p.input_size, s.w0, s.meta, origin + simd_lane);
+    output[out + origin + simd_lane] = bfloat(sum * scale);
+    return;
+  }
+  if (tile.rows == 2) {
+    float sum0, sum1;
+    kitani_dot_q80_2(x, x + p.input_size, p.input_size, s.w0, s.meta, origin + simd_lane, sum0, sum1);
+    output[out + origin + simd_lane] = bfloat(sum0 * scale);
+    output[out + p.output_size + origin + simd_lane] = bfloat(sum1 * scale);
+    return;
+  }
+  const sgmatrix::Lane l = sgmatrix::lane_map(simd_lane);
+  const uint last = tile.rows - 1;
+  device const bfloat *row0 = x + ulong(min(uint(l.fn), last)) * p.input_size;
+  device const bfloat *row1 = x + ulong(min(uint(l.fn) + 1, last)) * p.input_size;
+  float2 acc[FN][1];
+  zero(acc);
+  kitani_mma_q80(row0, row1, s.w0, s.meta, p.input_size, origin, simd_lane, acc);
+  const MoeTileDescriptor dst = tiles[t];
+  const ulong dst_out = ulong(dst.first_row) * p.output_size;
+  moe_mma_store<1>(acc, l, dst.rows, [&](uint row, uint column, float v) {
+    output[dst_out + ulong(row) * p.output_size + origin + column] = bfloat(v * scale);
+  });
+}
+
+// Pure Q8_0 direct-routed gate+up kernel (512 B TGEM for gate->up handoff only,
+// 1/2-row K-parallel paired column reuse + 0-TGEM 8-row MMA, eliminates addGather).
+kernel void kitani_q80_gate_up_shuffle(device bfloat *input [[buffer(0)]],
+                                       device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                       device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]],
+                                       device uchar *gsw1 [[buffer(4)]], device uchar *gsmeta [[buffer(5)]],
+                                       device uchar *usw0 [[buffer(6)]], device uchar *usw1 [[buffer(7)]],
+                                       device uchar *usmeta [[buffer(8)]], device bfloat *output [[buffer(9)]],
+                                       device const uint *slots [[buffer(10)]],
+                                       device const float *expert_scales [[buffer(11)]],
+                                       constant MoeGgufGateUpParams &p [[buffer(12)]],
+                                       constant ulong *chunks [[buffer(13)]],
+                                       uint2 group [[threadgroup_position_in_grid]],
+                                       uint simd_lane [[thread_index_in_simdgroup]],
+                                       uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup bfloat gate[8 * kColumns];
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const MoeGgufSegment gs = moe_gguf_segment<1>(tile.expert, p.experts, p.input_size, p.output_size,
+                                                p.gate_routed_format, p.gate_shared_format, slots, chunks,
+                                                p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
+  const MoeGgufSegment us = moe_gguf_segment<1>(tile.expert, p.experts, p.input_size, p.output_size,
+                                                p.up_routed_format, p.up_shared_format, slots, chunks,
+                                                p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
+  device const uchar *routedRows = gsw1;
+  const uint K = p.input_size, N = p.output_size;
+  const ulong out = ulong(tile.first_row) * N;
+  const uint origin = group.x * kColumns;
+  const bool up = simd_group == 1;
+  const auto row_input = [&](uint r) -> device const bfloat * {
+    return input + ulong(reinterpret_cast<device const uint *>(routedRows)[tile.first_row + r] / 9u) * K;
+  };
+  const auto product = [](float v, bfloat g) {
+    return bfloat(float(bfloat(v)) * splash_silu(float(g)));
+  };
+  if (tile.rows <= 2) {
+    const uint pairColumn = origin + simd_group * 16 + (simd_lane % 16);
+    const uint half_id = simd_lane >> 4;
+    const float gateScale = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
+    const float upScale = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
+    if (tile.rows == 1) {
+      float g, u;
+      kitani_dot_q80_pair(row_input(0), K, gs.w0, gs.meta, us.w0, us.meta, pairColumn, half_id, g, u);
+      if (simd_lane < 16)
+        output[out + pairColumn] = product(u * upScale, bfloat(g * gateScale));
+    } else {
+      float g0, u0, g1, u1;
+      kitani_dot_q80_pair2(row_input(0), row_input(1), K, gs.w0, gs.meta, us.w0, us.meta, pairColumn, half_id,
+                           g0, u0, g1, u1);
+      if (simd_lane < 16) {
+        output[out + pairColumn] = product(u0 * upScale, bfloat(g0 * gateScale));
+        output[out + N + pairColumn] = product(u1 * upScale, bfloat(g1 * gateScale));
+      }
+    }
+    return;
+  }
+  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, up ? 1 : 0);
+  const sgmatrix::Lane l = sgmatrix::lane_map(simd_lane);
+  const MoeGgufSegment s = up ? us : gs;
+  const auto inputs = moe_mma_inputs<9>(input, routedRows, tile, K, l);
+  float2 acc[FN][1];
+  zero(acc);
+  kitani_mma_q80(inputs.first, inputs.second, s.w0, s.meta, K, origin, simd_lane, acc);
+  if (!up) elements(acc, l, [&](uint row, uint column, float v) { gate[row * kColumns + column] = bfloat(v * scale); });
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (up) {
+    const MoeTileDescriptor dst = tiles[t];
+    const ulong dst_out = ulong(dst.first_row) * N;
+    moe_mma_store<1, false>(acc, l, dst.rows, [&](uint row, uint column, float v) {
+      output[dst_out + ulong(row) * N + origin + column] = product(v * scale, gate[row * kColumns + column]);
+    });
+  }
+}
+
 #endif
 
 // Gate and up in one pass: the bindings and grid of moe_expert_gguf_m<rows>_gate_up (kernels/shared/moe_gguf.metal),

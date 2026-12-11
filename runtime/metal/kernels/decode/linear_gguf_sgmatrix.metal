@@ -698,9 +698,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
   }
   if constexpr (Ep == EpHyperLow && F32 && L == 1) {
     // Fuse hyper_connection_low_table16f into the down projection: all 4 simdgroups
-    // cover one full 64-column Table16F span across 8 rows; transpose in `coefs` (4 KB >= 1 KB).
-    static_assert(Ep != EpHyperLow || kCoefs<F, true> * sizeof(Coef<F>) >= 8 * 64 * sizeof(bfloat),
-                  "coefs holds one 8x64 bfloat span");
+    // cover one full 64-column Table16F span across 8 rows; transpose in `coefs` (>= 1 KB).
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup bfloat *span_buf = reinterpret_cast<threadgroup bfloat *>(coefs);
 #pragma unroll
@@ -1088,7 +1086,11 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],        \
                    uint lane [[thread_index_in_simdgroup]]) {                                                   \
     threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                   \
-    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
+    constexpr uint kCoefSlots =                                                                                 \
+        (EP == EpHyperLow && gguf_sg::kCoefs<F, true> * sizeof(gguf_sg::Coef<F>) < 8 * 64 * sizeof(bfloat))     \
+            ? (8 * 64 * sizeof(bfloat) / sizeof(gguf_sg::Coef<F>))                                              \
+            : gguf_sg::kCoefs<F, true>;                                                                         \
+    threadgroup gguf_sg::Coef<F> coefs[kCoefSlots];                                                             \
     threadgroup uint arrival;                                                                                   \
     gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
     gguf_sg::decode<F, L, EP, true>(table, sums, w0, w1, meta, out, partials, counters, aux, p, tg, tid, sg,    \
@@ -1120,10 +1122,11 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
   GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l3_gu, F, 3) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l4_gu, F, 4)
 #define GGUF_SGF_FORMAT(F, f) GGUF_SGF_LANES(gguf_sg::F32Format<F>::type, f)
 QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
-// Fused hyper_connection_low_table16f epilogue for Q4_K / Q6_K down projections (L=1):
+// Fused hyper_connection_low_table16f epilogue for Q4_K / Q6_K / Q8_0 down projections (L=1):
 // writes silu(bf16(v) / 4) directly into Table16F (out) and sums (aux), eliminating 81 dispatches/cycle.
 GGUF_SGF_KERNEL(gguf_decode_sgf_q4k_l1_lt16f, gguf_sg::F32Format<FmtQ4K>::type, 1, EpHyperLow, float)
 GGUF_SGF_KERNEL(gguf_decode_sgf_q6k_l1_lt16f, gguf_sg::F32Format<FmtQ6K>::type, 1, EpHyperLow, float)
+GGUF_SGF_KERNEL(gguf_decode_sgf_q80_l1_lt16f, gguf_sg::F32Format<FmtQ80>::type, 1, EpHyperLow, float)
 
 // Apple7/8 32-column-per-simdgroup (NF=4, 2 simdgroups = 64 threads/TG = 64 cols/TG) F32 decode:
 // halves Table16F activation & seed/sum reads per weight, eliminates 2x redundant Meta loads (32 lanes = 32 cols),
@@ -1165,17 +1168,33 @@ inline void decode_nf4_f32(device const float *table, device const float *sums,
 
   const uint meta_units = groups / F::MetaGroups;
   const uint col = plane_row + lane;
+  constexpr bool single_meta = !F::ScaleInChunk && 2 * S::UnitSpans == F::MetaGroups;
   for (uint u = u0; u < u1; ++u) {
-    CoefSource<F> single_src;
-    single_src.meta =
-        F::loadMeta(meta + ((ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + col) * F::MetaBytes);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (single_meta) {
+      CoefSource<F> single_src;
+      single_src.meta =
+          F::loadMeta(meta + ((ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-    for (uint j = 0; j < S::J; ++j) {
-      C k = coefficient<F, true>(single_src, u, j);
-      if constexpr (CenteredChunk<F>::value)
-        k = 16777216.0f * k;
-      cu[j * NC + lane] = k;
+      for (uint j = 0; j < S::J; ++j) {
+        C k = coefficient<F, true>(single_src, u, j);
+        if constexpr (CenteredChunk<F>::value)
+          k = 16777216.0f * k;
+        cu[j * NC + lane] = k;
+      }
+    } else {
+      CoefSource<F> srcs[S::J];
+#pragma unroll
+      for (uint j = 0; j < S::J; ++j)
+        srcs[j] = coefficient_source<F, true>(w0, w1, meta, plane_tile, groups, col, u, j);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint j = 0; j < S::J; ++j) {
+        C k = coefficient<F, true>(srcs[j], u, j);
+        if constexpr (CenteredChunk<F>::value)
+          k = 16777216.0f * k;
+        cu[j * NC + lane] = k;
+      }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
@@ -1211,7 +1230,8 @@ inline void decode_nf4_f32(device const float *table, device const float *sums,
             for (uint f = h * FG; f < (h + 1) * FG; ++f) {
               half2 a;
               if constexpr (NibbleSubnormalChunk<F>::value) a = nibble_subnormal(ch, f);
-              else a = CenteredChunk<F>::subnormalOperand(ch, f);
+              else if constexpr (CenteredChunk<F>::value) a = CenteredChunk<F>::subnormalOperand(ch, f);
+              else a = operand_f32<F>(ch, f, nullptr);
               sgmatrix::mma_mixed(dot, a, b[f]);
             }
             if constexpr (S::HasMin) {
@@ -1275,6 +1295,7 @@ inline void decode_nf4_f32(device const float *table, device const float *sums,
                                     coefs, &arrival);                                                           \
   }
 GGUF_SGF_NF4_KERNEL(gguf_decode_sgf_q6k_l1_a_nf4_f32, gguf_sg::F32Format<FmtQ6K>::type, float)
+GGUF_SGF_NF4_KERNEL(gguf_decode_sgf_q80_l1_a_nf4_f32, gguf_sg::F32Format<FmtQ80>::type, float)
 #undef GGUF_SGF_NF4_KERNEL
 #undef GGUF_SGF_FORMAT
 #undef GGUF_SGF_LANES

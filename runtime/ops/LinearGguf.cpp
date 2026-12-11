@@ -659,11 +659,15 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    // Wide Q6_K LM heads (>= 32768 cols, 512+ TGs) run 4-5% faster with NF=4 (32 cols/sg, 64 threads/TG),
+    // Wide Q6_K / Q8_0 LM heads (>= 32768 cols, 512+ TGs) run faster with NF=4 (32 cols/sg, 64 threads/TG),
     // halving Table16F activation & seed reads per weight; smaller grids stay on NF=2 (128 threads/TG).
+    static const bool q80Nf4 = [] {
+      const char *v = std::getenv("SPLASH_Q80_NF4");
+      return !v || std::string_view(v) != "0";
+    }();
     const bool useNf4 = mma() && lanes == 1 && epilogue == 'a' &&
-                        s.formatId == GGUF_FMT_Q6K && plan.destination() == FloatOutput::Float32 &&
-                        s.outputSize >= 32768;
+                        (s.formatId == GGUF_FMT_Q6K || (q80Nf4 && s.formatId == GGUF_FMT_Q80)) &&
+                        plan.destination() == FloatOutput::Float32 && s.outputSize >= 32768;
     const std::string name = useNf4 ? kernelInstance(prefix + s.name() + "_l1_a_nf4", plan.destination())
                                     : kernelInstance(prefix + s.name() + suffix + "_" + epilogue, plan.destination());
     graph.add(name,
@@ -826,9 +830,14 @@ bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept
 bool Linear::takesHyperLowTable16F(const LinearPlan &plan, const Projection &p) noexcept {
   const LinearConfig c = plan.configuration();
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  static const bool q80Lt16f = [] {
+    const char *v = std::getenv("SPLASH_Q80_LT16F");
+    return !v || std::string_view(v) != "0";
+  }();
   return c.tile == LinearTile::GgufRegister && c.fp32Table && tableTiles(plan.workload().rows) == 1 &&
          plan.destination() == FloatOutput::BFloat16 && !p.rotation && segments.size() == 1 &&
-         (segments.front().formatId == GGUF_FMT_Q4K || segments.front().formatId == GGUF_FMT_Q6K) &&
+         (segments.front().formatId == GGUF_FMT_Q4K || segments.front().formatId == GGUF_FMT_Q6K ||
+          (q80Lt16f && segments.front().formatId == GGUF_FMT_Q80)) &&
          plan.workload().matrix.outputSize % GGUF_TABLE16_SPAN_INPUTS == 0;
 }
 
