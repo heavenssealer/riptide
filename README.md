@@ -1,233 +1,208 @@
-> **Unofficial fork: Splash on M1/M2 Macs.**
-> Splash is built by [Inco](https://github.com/incoai/splash): the engine, the models and the draft
-> models are theirs. This fork only adds support for Apple7/8 GPUs (M1, M2), which upstream Splash
-> does not run on: a kernel policy for those GPUs and Metal kernels written for them.
-> This is a community port, not an official Inco release.
->
-> - **M1/M2:** this branch ports [Splash 1.7.4](docs/release-notes/1.7.4.md) to Apple7/8 GPUs.
->   Packaged builds are listed on [the fork’s releases page](https://github.com/paperniuk/splash/releases).
->   Models you already downloaded run from their folder with `--model-dir`.
-> - **Neural Engine prefill** runs on M1/M2 too: the 27B processes long prompts about 1.5x faster
->   on an M1 Max. `--disable-ane` keeps everything on the GPU.
-> - **Decode on an M1 Max** (27B MLX 4-bit): about 61 tok/s on a code prompt, 46-60 across code
->   and prose prompts; chat prose is slower than code because fewer draft tokens hit.
-> - **Contributors:** [@ghisguth](https://github.com/ghisguth) tested the port on
->   an M2 Max and contributed GGUF and MLX decode speedups; [@sady4850](https://github.com/sady4850)
->   contributed the faster long-context attention and Neural Engine prefill from 128 rows; [@abssoul](https://github.com/abssoul),
->   [@airiclenz](https://github.com/airiclenz) and [@UtmostMaker](https://github.com/UtmostMaker) contributed
->   MoE, scheduler and upstream 1.4.1 work.
-> - **M3 and newer:** use official Splash, `brew install incoai/tap/splash`.
-> - **M1/M2 problems:** open an issue here, not upstream.
->
-> If this port is useful to you, a star here helps, and please star
-> [the original Splash](https://github.com/incoai/splash) too: all of this is built on their work.
+# Riptide
 
-# Splash
-
-[![CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
+[![Platform](https://img.shields.io/badge/platform-Apple%20Silicon%20(M1%2FM2%2FM3%2B)-black.svg)](#requirements)
+[![macOS](https://img.shields.io/badge/macOS-26.4%2B-blue.svg)](#requirements)
 
-**A local inference engine for Apple silicon, built around the model.**
+**High-throughput local LLM inference engine for Apple Silicon — specialized for Apple7/Apple8 GPUs (M1/M2) + Apple Neural Engine hybrid execution.**
 
-Splash runs coding agents and OpenAI or Anthropic compatible applications on
-one Mac. It combines [DFlash 2](https://inco.ai/blog/dflash2/) speculative
-decoding, specialized Metal kernels, and automatic memory planning, with
-vision, tool calling, and a built-in chat page.
-It reuses cached prefixes and batches concurrent requests automatically.
+Riptide is a performance-focused fork of [Inco's Splash](https://github.com/incoai/splash) built on top of [paperniuk/splash `1.7.7-m1.1`](https://github.com/paperniuk/splash/tree/1.7.7-m1.1). It combines **lossless custom Metal 4.0 kernels**, **3-step pipelined GPU + ANE hybrid prefill (`ops::AneMixer`)**, **DFlash2 speculative decoding + SAM suffix lookup**, and **OpenAI / Anthropic-compatible serving** to push Apple M1 Max / M2 Max hardware close to its physical memory-bandwidth and compute limits with zero accuracy loss.
 
-## Quick start
+> **Upstream attribution:** Riptide builds directly on [Inco's Splash](https://github.com/incoai/splash) and the Apple7/8 community port [paperniuk/splash](https://github.com/paperniuk/splash) (baseline commit `2d651b943d362cbc868f6cc78fc65b82a49945f5`, Apache-2.0). See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
-[Download the Splash desktop app](https://github.com/incoai/splash/releases/latest/download/Splash.dmg)
-for an Apple M3 or newer on macOS 26.4 or later, open the disk image and drag
-Splash into Applications.
+---
 
-The command line needs the same Mac and [Homebrew](https://brew.sh):
+## Highlights (`v3.1-q80-opt`)
 
-```bash
-brew install incoai/tap/splash
-splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
-```
+- **100% lossless Apple7 Metal decode kernels (`Q4_K_M`, `Q6_K`, `Q8_0`):**
+  - Zero-TGEM factored FP16-subnormal MMA (`kitani_mma_q4k`, `kitani_mma_q6k`) and dedicated single-format down projections (`kitani_down_q4k_m8`, `kitani_down_q6k_m8`).
+  - 2-row factored subnormal column kernels (`kitani_dot_q4k_pair2`, `kitani_dot_q4k_2`, `kitani_dot_q6k_2`) eliminating padded 8-row MMA overhead on small MoE tiles (**−16.1% MoE latency**).
+  - Additive Apple7 **`Q8_0`** Kitani MoE, fused `HyperLow + Table16F`, and `NF=4` LM head (**−3.10 ms/cycle**, **+11.9%** on Q8_0).
+  - Fused `hyper_connection_low_table16f` into Q4_K/Q6_K/Q8_0 down projections (**−81 GPU dispatches/cycle**).
+  - 32-col/simdgroup (`NF=4`) LM head kernels, shared-expert-first tile scheduling, SGF draft attention, `float4` hyper-connection/GDN decode, and sparse attention masked-block skipping (`sparse_attention_sgf.h`).
+- **3-step pipelined GPU + ANE hybrid prefill (`ops::AneMixer`):**
+  - Offloads **100%** of `mixer.inputProjection` and `mixer.outputProjection` across all layers to the Apple Neural Engine in scaled FP16 (`640 + 640 + 768 = 2048`-row ring, 5 independent `MTLSharedEvent` channels, ~212 MiB footprint, automatic GPU fallback).
+  - Delivers **+26% to +32% faster cold prefill** (2K–8K) and **+14.4%** at 71.5K tokens while matching GPU top-1 predictions (`36/36` exact on `teacher-logits`).
+- **Full serving stack:**
+  - OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`) and Anthropic (`/v1/messages`) APIs with streaming, tool calls, JSON Schema output, reasoning effort controls, vision (images/PDFs), persistent disk prefix cache, and automatic memory release.
+- **Opt-in experimental controls:**
+  - Anchor-Exact MoE-Spec (`SPLASH_MOE_SPEC_BUDGET`, default `0` = exact).
 
-The first run downloads the model and its matching draft and starts serving
-on `127.0.0.1:8000`. Later starts reuse the downloads; leave room on disk for
-them ([storage requirements](docs/server.md#model-storage)).
+---
 
-Once it prints `Ready`, leave this terminal open. Open <http://127.0.0.1:8000>
-in your browser, or run an installed coding agent from another terminal:
+## Verified Benchmarks (Apple M1 Max, 32-core GPU, 16-core ANE, 64 GB / 400 GB/s)
 
-```bash
-splash opencode    # or: splash claude / splash codex / splash hermes / splash pi
-```
+Measured on `MacBookPro18,4` (macOS 26.4 / 27.0) with **`Qwen4-35B-A3B`** (`RadixArk/Qwen4-35B-A3B-Dflash2` draft, `int8` KV & cached states, vision enabled, ANE mixer active):
 
-For a server started with another `--port`, pass the same `--port` to the agent.
+### Decode Throughput
 
-Press Ctrl+C in the server terminal to stop Splash.
-For LM Studio Bionic, follow its [Splash setup guide](https://lmstudio.ai/blog/splash-engine).
+| Quantization | Context | Peak RAM | Plain Decode (no draft) | Drafted Decode (DFlash2) | Avg Acceptance |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Official `Q4_K_M`** | `128K` | `~24 GB` | **`52.5 tok/s`** (`18.21 ms` GPU) | **`102.1–116.1 tok/s`** *(peak `124.6`)* | `3.85–4.45 tok/cyc` |
+| **Official `Q8_0`** | `32K` | `~39 GB` | — | **`103.9 tok/s`** *(peak `112.3`)* | `4.12 tok/cyc` |
 
-## Use the API
+- **vs. `llama.cpp` (same M1 Max, 4-task live suite):** Riptide v3 averages **`85.2 tok/s`** vs. `47.2 tok/s` for `llama.cpp` DFlash2/MTP (**`1.81×`** faster).
+- **Published `llm-bench.io` run (`Q8_0`, 32K):** `88.9 tok/s` aggregate (`117.8 tok/s` Code Generation, `100.4 tok/s` Agent Workflow, `82.6 tok/s` Research & Analysis).
+- **Multi-usage 16-task automated suite (`Q4_K_M`, 7 domains):** **16/16 pass (98.8% score)**, **`112.4 tok/s` avg** (`149.5 tok/s` code, `170.8 tok/s` structured JSON).
 
-OpenAI Chat Completions, Responses and Completions, and Anthropic Messages,
-with streaming, tool calls, JSON Schema output, and base64 images and PDFs:
+### Hybrid GPU + ANE Prefill & Prefix Cache (`Q4_K_M`)
 
-```bash
-curl http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M",
-    "messages": [{"role": "user", "content": "Explain speculative decoding in one sentence."}]
-  }'
-```
+| Prompt Length | Cold Prefill (ANE+GPU) | Cold TTFT | Warm Cache TTFT | Warm Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| `614 tok` | `906 tok/s` | `0.68 s` | — | — |
+| `2,074 tok` | **`1,171 tok/s`** | `1.77 s` | `133.8 ms` | `13.2×` |
+| `8,011 tok` | **`974 tok/s`** | `8.23 s` | **`87.5 ms`** | **`94.1×`** |
+| `30,902 tok` | **`886 tok/s`** | `34.89 s` | **`143.0 ms`** | **`244.0×`** |
+| `71,530 tok` | **`681 tok/s`** | `105.0 s` | — | — |
 
-Reasoning follows the model default; `"reasoning_effort": "none"` turns it off
-in Chat. Anthropic Messages requests ask for reasoning with `thinking`.
-Flint and Inkling-2-Mini decide for themselves whether to reason: Inkling-2-Mini
-still reasons briefly when asked for none.
-[Reasoning settings](docs/server.md#default-reasoning-effort) ·
-[Tool calls](docs/api.md#tool-calls) ·
-[API details](docs/api.md)
+### Engine Optimization Progression (`decode-profile`, B=1, 2K ctx, `Q4_K_M`)
 
-## Models
-
-Splash supports these model families, with a matching DFlash2 draft selected
-automatically:
-
-| Model | GGUF example | MLX 4-bit |
-| --- | --- | --- |
-| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen4-35B-A3B-4bit` |
-| Qwen3.8-27B | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen3.8-27B-4bit` |
-| Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen3.6-35B-A3B-4bit` |
-| Ornith-1.5-122B | `unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL` | `ornith-ai/Ornith-1.5-122B-MLX-4bit` |
-| Qwen3.8-Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | `mlx-community/Qwen3.8-Flash-Next-4bit` |
-| Flint | `unsloth/flint-GGUF:UD-Q4_K_XL` | `mlx-community/flint-mixed-3-4bit` |
-| Inkling-2-Mini | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | `mlx-community/Inkling-2-Mini-4bit` |
-
-Unsloth GGUF variants span **1–8 bits**, including mixed-precision UD formats
-up to `UD-Q8_K_XL`, whose BF16 tensors load too. Whole-BF16 and F16 models are
-not supported: the installer refuses a GGUF whose projections and experts are
-all BF16, F16 or F32.
-[Prism ML Ternary Bonsai 2](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf)
-and [2.5](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) are also
-supported in PQ2_0 (7.2 GB), including vision. Inkling-2-Mini also loads
-from its release, `thinkingmachines/Inkling-2-Mini`. Pass
-`OWNER/REPO:VARIANT` to `--model`, as in the quick start. MLX targets can be
-affine 2–8-bit, including mixed precision, mxfp4, mxfp8 or nvfp4. NVIDIA's and
-unsloth's NVFP4 checkpoints and NVFP4 GGUFs also load. Smaller Qwen3.8-27B,
-Qwen3.6-35B-A3B and Inkling-2-Mini variants, and Qwen4-35B-A3B UD-Q4_K_M, run on
-[24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs).
-[27B variants](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) ·
-[35B variants](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) ·
-[Ornith-1.5-122B variants](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) ·
-[Flash-Next variants](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main) ·
-[Qwen4-35B-A3B variants](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) ·
-[Inkling-2-Mini variants](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main)
-
-Qwen4-35B-A3B uses [RadixArk's draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
-Vision and the tokenizer come from the target model's source.
-[Model loading and compatibility](docs/models.md#upstream-model-loading) ·
-[Supported formats](docs/models.md#gguf-targets)
-
-To serve files already on this Mac, pass the target's GGUF file or GGUF/MLX
-directory directly, and a compatible local DFlash2 draft:
-
-```bash
-splash serve --model local/qwen \
-  --model-dir /models/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf \
-  --draft-model /models/Qwen3.8-27B-DFlash2
-```
-
-This prepares local files without contacting the Hub; `--model` is the name
-reported by the API. Omit `--draft-model` to use the family's draft from the
-Hub cache, or add `--mmproj /models/mmproj-BF16.gguf` for a GGUF's vision.
-See [local model files](docs/models.md#local-model-files) for details.
-
-## Settings
-
-Memory and context are sized automatically, up to the model's native context
-window. To set your own limits or cache options, add these to `splash serve`:
-
-| Option | Purpose |
-| --- | --- |
-| `--max-memory 28G` | Cap Metal memory use. |
-| `--idle-release off` | Keep the model in memory while idle (default: release after 10m). |
-| `--max-context 100K` | Set the context limit. Up to `1M` tokens. |
-| `--language-only` | Skip vision; serve text only. |
-| `--kv-format bf16` | Use BF16 KV cache. Default: 8-bit (INT8). |
-| `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
-| `--prefill-bound-ms 1000` | Longest prefill GPU command buffer. Prefill ends a buffer at every layer, so 2048-token chunks still fit at most context lengths. Default: 2000 (`SPLASH_PREFILL_BOUND_MS`), so macOS does not abort long-context prefill for stalling the display (`ImpactingInteractivity`); after such an abort the restarted engine halves it, down to 500. `--prefill-mode full` always sends whole 2048-token chunks. `/status` reports it as `scheduler.prefill_bound_ms`. |
-| `--cached-states exact` | Cache recurrent states unquantized. Default: 8-bit (INT8). |
-| `--activations bf16` | Use BF16 activations. Default: auto. |
-| `--disable-ane` | Prefill on the GPU alone. Default: the 27B also uses the Neural Engine. |
-| `--ane-ffn-share 0.35 --ane-ffn-minimum-rows 520` | Set the Neural Engine's share of the prefill FFN and the least rows it takes. By default Splash calibrates the shares for one and two steps. On M1/M2 a fixed share defaults to 256 rows. A share of `0` keeps the FFN on the GPU. |
-| `--max-cache-disk 16G` | Cap the SSD cache (default: auto, up to 32 GiB; `0` turns it off). |
-| `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
-
-Use `--max-memory` to leave room for other applications.
-The server listens on localhost without authentication by default. For LAN
-access, authentication, browser apps on other origins, and other options, see
-[server configuration](docs/server.md#server-configuration) or
-`splash serve --help`.
-[KV precision](docs/server.md#kv-cache-precision) ·
-[SSD cache](docs/server.md#ssd-cache) ·
-[Advanced memory settings](docs/server.md#memory-and-context)
-
-## Performance
-
-Measured with Splash 1.0 on an M5 Pro (16-core GPU, 48 GB), using its model
-packages and selected SPEED-Bench coding prompts over HTTP. Ratios compare
-with the next-fastest engine measured in that benchmark. Qwen3.8-Flash-Next
-(`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`) was measured the same way
-with this release on an M5 Pro (20-core GPU, 64 GB); its ratios compare with
-Strata serving the same GGUF on that Mac.
-
-| Metric | Qwen3.6-35B-A3B | Qwen3.8-27B | Qwen3.8-Flash-Next |
+| Milestone Tag | Fused GPU Cycle | MoE Experts (40×) | Dispatches / Cycle |
 | --- | ---: | ---: | ---: |
-| Decode · short prompt | 210 tok/s (1.7×) | 74 tok/s (2.0×) | 95 tok/s (1.3×) |
-| Prefill · 32K prompt | 2,011 tok/s (1.3×) | 363 tok/s (1.2×) | 1,312 tok/s (1.3×) |
-| Cached time to first token · 32K replay | 123 ms (6.6×) | 282 ms (7.3×) | 171 ms (212×) |
-| Aggregate decode · 4 concurrent short prompts | 357 tok/s (2.0×) | 170 tok/s (3.9×) | 171 tok/s (2.4×) |
+| `pre-decode-opt` (v1 + ANE mixer) | `36.32 ms` | `12.70 ms` | `1,109` |
+| `v2-decode-opt` | `34.17 ms` | `12.70 ms` | `1,109` |
+| `v3-decode-opt` | **`32.98 ms`** *(−9.2%)* | **`10.65 ms`** *(−16.1%)* | **`1,028`** *(−81)* |
+| `v3.1-q80-opt` | + additive `Q8_0` MoE / HyperLow / NF=4 (`−3.10 ms/cycle`, `+11.9%` on `Q8_0`) | | |
 
-[Launch benchmarks](https://inco.ai/blog/splash/) ·
-[Measurement details](docs/performance.md#splash-10-launch-benchmarks) ·
-[Run benchmarks locally](docs/validate.md#local-benchmarks)
+---
 
-### GGUF against llama.cpp
+## Requirements
 
-Same Unsloth UD-Q4_K_M weights on Metal. Decode speed in tok/s:
+- **Hardware:** Apple Silicon Mac (M1 / M2 / M3 / M4 / M5; Apple7/8 tuned by default).
+- **OS:** macOS **26.4** or later (`MACOS_MIN_VERSION := 26.4`).
+- **Toolchain:** Xcode Command Line Tools / Xcode with Metal 4.0 compiler (`xcrun -sdk macosx clang++`, `metal`, `metallib`).
+- **Python:** Python 3.12, 3.13, or 3.14 (for the HTTP server, installer, and test scripts).
 
-| Model | Engine | M5 Pro, 20-core GPU | M3 Max, 40-core GPU |
-| --- | --- | ---: | ---: |
-| 27B | llama.cpp | 16 | 17 |
-| | llama.cpp with MTP | 27 | 20 |
-| | **Splash** | **74** | **92** |
-| 35B-A3B | llama.cpp | 69 | 66 |
-| | **Splash** | **175** | **209** |
+---
 
-That is **2.5–3.2×** as fast on the 35B and **4.5–5.3×** on the 27B
-(**2.7–4.6×** against MTP).
+## Building from Source
 
-**Closely matches llama.cpp's predictions.**
+```bash
+# Build native engine binary (build/splash) and Metal libraries (build/splash.metallib, build/host-step.metallib)
+make -j$(sysctl -n hw.ncpu)
 
-| Next-token agreement ↑ | 27B | 35B-A3B |
-| --- | ---: | ---: |
-| llama.cpp: CPU vs. GPU | 97.8% | 96.5–96.9% |
-| llama.cpp: single-token vs. batched | 99.65–99.75% | 97.95% |
-| **Splash vs. llama.cpp** | **99.30–99.45%** | **97.83–98.14%** |
+# Clean all build artifacts
+make clean
+```
 
-Splash uses BF16 KV and `--disable-ane` in this comparison.
-[Benchmark details](docs/performance.md#gguf-against-llamacpp)
+To also bootstrap the local `.venv` for the Python server and model installer:
 
-## Design
+```bash
+make install-environment
+```
 
-Each supported model pairs a trained DFlash2 draft with Metal kernels for its
-shapes. The runtime, scheduler, cache, and API are shared. Weights are
-converted to the kernels' layouts as they load, with no copy on disk; kernels
-ship precompiled, with no Xcode or local tuning required.
-[How Splash works](https://inco.ai/blog/splash/)
+---
 
-## More
+## Serving Models
 
-- [Documentation](docs/README.md): configuration, API, internals, building, and testing.
-- [Issues and feedback](https://github.com/incoai/splash/issues)
-- [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from
-  llama.cpp; see [third-party notices](THIRD_PARTY_NOTICES). Model weights keep their own licenses.
+### Serve a Hub model
+
+```bash
+./splash serve --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M
+```
+
+### Serve local GGUF / MLX files (offline)
+
+```bash
+./splash serve \
+  --model local/qwen4-q4km \
+  --model-dir /path/to/Qwen4-35B-A3B-Q4_K_M.gguf \
+  --draft-model /path/to/Qwen4-35B-A3B-Dflash2 \
+  --mmproj /path/to/mmproj-Qwen4-35B-A3B-BF16.gguf \
+  --host 127.0.0.1 --port 18190 \
+  --max-context 131072 \
+  --kv-format int8 --cached-states int8 \
+  --weights original --verify-rows auto \
+  --persistent-cache --max-cache-disk 16G
+```
+
+### Supported Model Families
+
+`Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen3.8-Flash-Next`, `Ornith-1.5-122B`, `Flint`, `Inkling-2-Mini`, and `Ternary-Bonsai-2/2.5` (GGUF 1–8 bit including UD mixed-precision & NVFP4, plus MLX 2–8 bit / MXFP4 / MXFP8 / NVFP4). See [docs/models.md](docs/models.md) for details.
+
+### Runtime Environment Controls
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SPLASH_DISABLE_ANE_MIXER` | `0` | Set to `1` to disable the 3-step ANE mixer prefill offload and stay GPU-only. |
+| `SPLASH_ANE_MIXER_NO_OUT` | `0` | Set to `1` to offload only mixer input projections to ANE (keep output projections on GPU). |
+| `SPLASH_M1_KITANI_OPT` | `1` (auto on Apple7) | Toggle Apple7 direct-read Kitani MoE kernels. |
+| `SPLASH_M1_PAIR_Q4K` | `1` (auto on Apple7) | Toggle fused gate/up pair Q4_K expert shaders. |
+| `SPLASH_M1_SHUFFLE_Q4K` | `1` (auto on Apple7) | Toggle SIMD-shuffled Q4_K expert shaders. |
+| `SPLASH_Q80_MOE` | `1` (auto on Apple7) | Toggle Apple7 Q8_0 Kitani MoE kernels. |
+| `SPLASH_Q80_LT16F` | `1` (auto on Apple7) | Toggle fused `HyperLow + Table16F` Q8_0 down projection. |
+| `SPLASH_Q80_NF4` | `1` (auto on Apple7) | Toggle 32-col/sg (`NF=4`) Q8_0 LM head kernel. |
+| `SPLASH_MOE_SPEC_BUDGET` | `0` *(exact)* | Opt-in Anchor-Exact MoE-Spec budget (`0` = 100% exact routing). |
+
+---
+
+## Testing, Verification & Benchmarking
+
+```bash
+# Full validation gate (source checks, CPU/Metal tests, sanitizers, Python, app)
+make check
+
+# Core test suites
+make test-engine-cpu
+make test-engine-metal
+make test-python
+
+# Key native microbenchmarks & parity oracles
+make -j$(sysctl -n hw.ncpu) \
+  build/engine-tests/decode-profile \
+  build/engine-tests/teacher-logits \
+  build/engine-tests/gguf-moe-benchmark \
+  build/engine-tests/gguf-projection-benchmark
+
+# Example: verify Kitani MoE kernel numerical parity
+build/engine-tests/gguf-moe-benchmark build/splash.metallib kitani-check 35b 4 q4k q6k q4k
+
+# Example: profile decode cycle latency (plain vs. drafted + per-kernel attribution)
+build/engine-tests/decode-profile --model <prepared-model-dir> --plain 1
+build/engine-tests/decode-profile --model <prepared-model-dir> --attribute on
+```
+
+---
+
+## Repository Layout
+
+```text
+riptide/
+├── runtime/
+│   ├── metal/
+│   │   ├── abi/                  # Host <-> Metal shader ABI structs
+│   │   └── kernels/
+│   │       ├── common/           # Shared Metal templates (GGUF MMA, SGF attention, quant formats)
+│   │       ├── decode/           # Decode kernels (SG matrix, GDN, draft, sampling)
+│   │       ├── prefill/          # Prefill kernels (ANE mixer/FFN pack/unpack, GDN, INT8)
+│   │       └── shared/           # Shared kernels (MoE, hyper-connection, block indexer, vision)
+│   ├── ane/                      # Private Apple Neural Engine program & MTLSharedEvent handoff
+│   ├── ops/                      # C++ operator dispatch & kernel selection (MoE, LinearGguf, AneMixer, ...)
+│   ├── model/                    # Model targets (Qwen4Exp, Qwen3.8, Inkling2, Flint, DFlashDraft, Runtime)
+│   └── engine/                   # Scheduler, KV pool, prefix/SSD cache, memory governor, IPC protocol
+├── server/                       # Python OpenAI & Anthropic HTTP server
+├── install/                      # Model preparation & Hub download pipeline
+├── dev/
+│   ├── benchmarks/               # decode-profile, teacher-logits, gguf-moe/projection benchmarks
+│   ├── tests/                    # C++/ObjC++/Metal unit & oracle tests + Python server tests
+│   └── tools/                    # Build config/identity tools & kitani_metal_source.py codegen
+├── app/                          # macOS desktop wrapper
+├── docs/                         # Detailed internals, API, server, model, and validation docs
+├── KITANI-M1.md                  # Technical notes on the Apple7 Kitani Q4_K shader design
+├── AGENTS.md                     # Engineering invariants & playbook for AI coding agents
+└── Makefile                      # Native C++20 + Metal 4.0 build system
+```
+
+---
+
+## Documentation
+
+- [AGENTS.md](AGENTS.md) — Engineering invariants, Apple7 optimization playbook, and verification workflow.
+- [KITANI-M1.md](KITANI-M1.md) — Original Apple7 Kitani Q4_K shader architecture notes.
+- [docs/README.md](docs/README.md) — Upstream Splash documentation index ([internals](docs/internals.md), [API](docs/api.md), [server](docs/server.md), [models](docs/models.md), [quants](docs/quants.md), [validation](docs/validate.md)).
+
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). GGUF kernels include MIT-licensed material derived from `llama.cpp`; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Model weights retain their respective licenses.
