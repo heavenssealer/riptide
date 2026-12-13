@@ -14,6 +14,7 @@
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/SgfSession.hpp"
 #include "model/SpilledKvReads.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
@@ -612,6 +613,115 @@ struct Runtime::Impl {
   ops::AneFfn *aneFfn;
   ops::AneMixer *aneMixer = nullptr;
   bool aneMixerActive = false;
+  // Opt-in GPU Semantic Gravity Fields (SPLASH_SGF_KV=1; default off).
+  ops::SgfConfig sgfConfig = ops::SgfConfig::fromEnvironment();
+  std::array<std::unique_ptr<SgfSession>, kLaneCount> sgfSessions{};
+  std::array<uint64_t, kLaneCount> sgfChunkBasePos{};
+  MetalBuffer sgfRehydrateZeroBase;
+  MetalBuffer sgfRehydrateOutBase;
+  GdnParityBuffers sgfRehydrateZero{};
+  GdnParityBuffers sgfRehydrateOut{};
+  [[nodiscard]] bool sgfActive() const noexcept {
+    return sgfConfig.enabled && ops::SgfField::supports(kvPages.layout());
+  }
+  [[nodiscard]] SgfSession &sgfSession(uint32_t stateLane) {
+    auto &slot = sgfSessions.at(stateLane);
+    if (!slot) slot = std::make_unique<SgfSession>(backend, kvPages.layout(), sgfConfig);
+    return *slot;
+  }
+  void ensureSgfRehydrateCells() {
+    if (sgfRehydrateZeroBase) return;
+    const uint64_t cellBytes = groupCellBytes(geometry.target.stateLayout);
+    if (!cellBytes) return;
+    sgfRehydrateZeroBase = backend.allocateBuffer(cellBytes, BufferStorage::Shared, "sgf_rehydrate_zero_gdn");
+    sgfRehydrateOutBase = backend.allocateBuffer(cellBytes, BufferStorage::Shared, "sgf_rehydrate_out_gdn");
+    std::memset(sgfRehydrateZeroBase.contents(), 0, sgfRehydrateZeroBase.sizeBytes());
+    sgfRehydrateZero = groupCellBuffers(backend, sgfRehydrateZeroBase, geometry.target.stateLayout);
+    sgfRehydrateOut = groupCellBuffers(backend, sgfRehydrateOutBase, geometry.target.stateLayout);
+  }
+  void rehydrateOrbitalRecords(SgfSession &session, std::span<const OrbitalRecallRecord> records) {
+    if (records.empty()) {
+      session.finalizeRecalledSlots(0);
+      return;
+    }
+    ensureSgfRehydrateCells();
+    const ops::SgfConfig &cfg = session.config();
+    const MetalBuffer invFreq = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
+    const float ropeScale = geometry.target.ropeScaling.attentionFactor();
+    uint32_t recalledOffset = 0;
+    std::vector<uint32_t> combined;
+    for (const OrbitalRecallRecord &rec : records) {
+      if (rec.recordTokens.empty()) continue;
+      if (recalledOffset + rec.recordTokens.size() > cfg.recalledBudget) break;
+      const uint32_t maxSpan = std::min<uint32_t>(kPrefillRows, session.scratchCapacityTokens());
+      const uint32_t recLen = static_cast<uint32_t>(rec.recordTokens.size());
+      if (recLen > maxSpan) continue;
+      const uint32_t prefLen = std::min<uint32_t>(static_cast<uint32_t>(rec.prefixTokens.size()), maxSpan - recLen);
+      combined.clear();
+      combined.reserve(prefLen + recLen);
+      if (prefLen > 0) {
+        combined.insert(combined.end(), rec.prefixTokens.end() - static_cast<std::ptrdiff_t>(prefLen),
+                        rec.prefixTokens.end());
+      }
+      combined.insert(combined.end(), rec.recordTokens.begin(), rec.recordTokens.end());
+      const uint32_t totalRows = static_cast<uint32_t>(combined.size());
+
+      // Populate prefill arena slot 0 with [prefix][record] at positions 0 .. totalRows - 1.
+      auto *layoutBuf = contents<SplashLaneRows>(prefillArena->get(PrefillTensor::LaneLayout, 0), "sgf rehydrate lane");
+      layoutBuf[0] = {0u, totalRows};
+      auto *tokBuf = contents<uint32_t>(prefillArena->get(PrefillTensor::InputTokens, 0), "sgf rehydrate tokens");
+      auto *posBuf = contents<uint32_t>(prefillArena->get(PrefillTensor::TargetPositions, 0), "sgf rehydrate pos");
+      for (uint32_t i = 0; i < totalRows; ++i) {
+        tokBuf[i] = combined[i];
+        posBuf[uint64_t{i} * 3 + 0] = i;
+        posBuf[uint64_t{i} * 3 + 1] = i;
+        posBuf[uint64_t{i} * 3 + 2] = i;
+      }
+
+      CommandGraph g;
+      QwenTargetPrefillChunk chunk{};
+      chunk.buffers = prefillBuffers(*prefillArena, 0);
+      chunk.rows = totalRows;
+      addRopeTables(g, prefillArena->get(PrefillTensor::TargetPositions, 0), totalRows,
+                    prefillArena->get(PrefillTensor::DraftPositions, 0), 0u, chunk.buffers.ropeCos,
+                    chunk.buffers.ropeSin, prefillArena->get(PrefillTensor::DraftRopeCos, 0),
+                    prefillArena->get(PrefillTensor::DraftRopeSin, 0));
+      targetModel->addEmbedding(g, prefillArena->get(PrefillTensor::InputTokens, 0), chunk.buffers.hidden[0],
+                                totalRows);
+
+      QwenTargetPrefillSequence seq{};
+      seq.lane = 0;
+      seq.rowBegin = 0;
+      seq.rows = totalRows;
+      seq.tokens = combined;
+      seq.request = {combined, [](uint64_t pos) {
+                       const auto p = static_cast<uint32_t>(pos);
+                       return std::array<uint32_t, 3>{p, p, p};
+                     }};
+      seq.chunk = ops::PagedAttention::chunkParams(0u, totalRows, (totalRows + kTileRows - 1) / kTileRows * kTileRows,
+                                                   session.scratchCapacityTokens() / kv::kPageTokens);
+      seq.pageTables = session.scratchPageTables();
+      seq.convolutionIn = sgfRehydrateZero.convolutionLayers;
+      seq.convolutionOut = sgfRehydrateOut.convolutionLayers;
+      seq.recurrentIn = sgfRehydrateZero.recurrentLayers;
+      seq.recurrentOut = sgfRehydrateOut.recurrentLayers;
+      seq.auxiliaryIn = sgfRehydrateZero.auxiliary;
+      seq.auxiliaryOut = sgfRehydrateOut.auxiliary;
+      seq.sgfField = nullptr; // Rehydration writes clean KV into scratch without well bias
+      seq.skipBlockIndexer = true;
+      seq.pleLogicalPosition = 0u;
+      chunk.sequences = std::span(&seq, 1);
+
+      SpilledKvReads noSpill;
+      static_cast<void>(targetModel->addPrefill(g, std::span(&chunk, 1), session.storage(), noSpill,
+                                                {0, geometry.target.layers}, nullptr, nullptr));
+      // Copy ONLY the record's KV slots [prefLen .. prefLen + recLen) into the recalled pool with composed RoPE!
+      session.installRecalledSpan(g, invFreq, prefLen, recLen, recalledOffset, ropeScale);
+      static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+      recalledOffset += recLen;
+    }
+    session.finalizeRecalledSlots(recalledOffset);
+  }
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
@@ -1998,11 +2108,18 @@ struct Runtime::Impl {
     auto *tokens = contents<uint32_t>(prefillArena->get(PrefillTensor::InputTokens, chunk), "prefill input tokens");
     auto *positions =
         contents<uint32_t>(prefillArena->get(PrefillTensor::TargetPositions, chunk), "target RoPE positions");
+    const bool useSgf = sgfActive();
+    const uint32_t sgfBaseFrame = useSgf ? sgfSessions[entry.stateLane]->frameTokens() : 0u;
+    const uint32_t sgfRelOffset =
+        useSgf ? static_cast<uint32_t>(item.logicalPosition - sgfChunkBasePos[entry.stateLane]) : 0u;
     for (uint32_t index = 0; index < item.tokenCount; ++index) {
       const uint32_t token = item.inputTokens[index];
       if (token >= geometry.target.vocabularySize) throw std::invalid_argument("prompt token is out of vocabulary");
       tokens[row + index] = token;
-      const std::array<uint32_t, 3> rotary = ropePosition(entry, item.logicalPosition + index);
+      const std::array<uint32_t, 3> rotary =
+          useSgf ? std::array<uint32_t, 3>{sgfBaseFrame + sgfRelOffset + index, sgfBaseFrame + sgfRelOffset + index,
+                                           sgfBaseFrame + sgfRelOffset + index}
+                 : ropePosition(entry, item.logicalPosition + index);
       std::copy(rotary.begin(), rotary.end(), positions + (uint64_t{row} + index) * 3);
     }
   }
@@ -2058,7 +2175,9 @@ struct Runtime::Impl {
       const ModelBatchItem &item = items[lane];
       Request &entry = prefillLane(item);
       entries[lane] = &entry;
-      const LaneTables tables = synchronizedTables(entry, item);
+      sgfChunkBasePos[entry.stateLane] = item.logicalPosition;
+      const LaneTables tables = sgfActive() ? LaneTables{sgfSession(entry.stateLane).framePageTables(), {}}
+                                            : synchronizedTables(entry, item);
       const uint64_t end = item.logicalPosition + item.tokenCount;
       QwenLogicalLengths lengths = states.metadata(entry.stateLane).lengths;
       size_t nextCapture = 0;
@@ -2080,7 +2199,13 @@ struct Runtime::Impl {
         sequence.lane = lane;
         sequence.rowBegin = chunk.rows;
         sequence.captureBegin = chunk.capturedRows;
-        sequence.chunk = chunkParams(part.logicalPosition, part.tokenCount, item.pageTable);
+        sequence.chunk =
+            sgfActive()
+                ? ops::PagedAttention::chunkParams(
+                      sgfSession(entry.stateLane).frameTokens() + offset, part.tokenCount,
+                      (part.tokenCount + kTileRows - 1) / kTileRows * kTileRows,
+                      sgfSession(entry.stateLane).config().totalFramePages())
+                : chunkParams(part.logicalPosition, part.tokenCount, item.pageTable);
         sequence.tables = tables;
         sequence.captures = activeDraftCaptures(entry, part);
         sequence.stateCaptures = stateCaptures(part, sequence.captures, lengths);
@@ -2508,6 +2633,10 @@ struct Runtime::Impl {
         destination.auxiliaryIn = in.auxiliary;
         destination.auxiliaryOut = out.auxiliary;
         destination.imageRows = imageRows;
+        if (sgfActive()) {
+          destination.sgfField = &sgfSession(sequence.entry->stateLane).field();
+          destination.pleLogicalPosition = part.logicalPosition;
+        }
         // A state at the part's end takes the codes of the state the part
         // writes, and the convolution rows and auxiliary state of the cell
         // it writes them to (above, or sealStates).
@@ -2526,8 +2655,9 @@ struct Runtime::Impl {
       }
       model.sequences = sequences[c];
     }
+    const kv::PageStorage &activeKv = sgfActive() ? sgfSession(entries[0]->stateLane).storage() : kvPages;
     const std::vector<MetalBuffer> finalHidden =
-        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn,
+        targetModel->addPrefill(graph, modelChunks, activeKv, reads, layers, aneFfn,
                                 aneMixerActive ? aneMixer : nullptr);
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
@@ -2600,11 +2730,16 @@ struct Runtime::Impl {
   // Each lane's anchor's RoPE position, from which the target rotates its
   // verify rows by their depths in its tree (encodeBatchVerifyInput): its
   // pending token's, a text row after any image, whose three axes are one.
-  static std::array<uint32_t, kLaneCount> anchorPositions(std::span<Request *const> entries,
-                                                         std::span<const ModelBatchItem> items) {
+  std::array<uint32_t, kLaneCount> anchorPositions(std::span<Request *const> entries,
+                                                   std::span<const ModelBatchItem> items) {
     std::array<uint32_t, kLaneCount> anchors{};
-    for (size_t lane = 0; lane < entries.size(); ++lane)
-      anchors[lane] = ropePosition(*entries[lane], items[lane].logicalPosition)[0];
+    for (size_t lane = 0; lane < entries.size(); ++lane) {
+      if (sgfActive()) {
+        anchors[lane] = sgfSession(entries[lane]->stateLane).frameTokens();
+      } else {
+        anchors[lane] = ropePosition(*entries[lane], items[lane].logicalPosition)[0];
+      }
+    }
     return anchors;
   }
 
@@ -3005,15 +3140,31 @@ struct Runtime::Impl {
       decode.gdnTapeLanes[lane] = {decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity),
                                    decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity ^ 1),
                                    metadata.pendingPath};
-      sequences[lane] = {.lane = lane,
-                         .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
-                         .pageTables = tables.pages,
-                         .indexTable = tables.index,
-                         .auxiliaryIn = states.current(entry.stateLane).auxiliary};
+      if (sgfActive()) {
+        SgfSession &session = sgfSession(entry.stateLane);
+        sequences[lane] = {.lane = lane,
+                           .chunk = ops::PagedAttention::chunkParams(
+                               session.frameTokens(), step.laneCap,
+                               (step.laneCap + kTileRows - 1) / kTileRows * kTileRows,
+                               session.config().totalFramePages()),
+                           .pageTables = session.framePageTables(),
+                           .indexTable = {},
+                           .auxiliaryIn = states.current(entry.stateLane).auxiliary,
+                           .sgfField = &session.field(),
+                           .skipBlockIndexer = true,
+                           .pleLogicalPosition = items[lane].logicalPosition};
+      } else {
+        sequences[lane] = {.lane = lane,
+                           .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
+                           .pageTables = tables.pages,
+                           .indexTable = tables.index,
+                           .auxiliaryIn = states.current(entry.stateLane).auxiliary};
+      }
     }
     const QwenTargetPrefillChunk chunk{buffers, std::span(sequences).first(lanes), step.rows, &decode};
+    const kv::PageStorage &activeKv = sgfActive() ? sgfSession(entries[0]->stateLane).storage() : kvPages;
     static_cast<void>(
-        targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads, {0, geometry.target.layers}, nullptr));
+        targetModel->addPrefill(graph, std::span(&chunk, 1), activeKv, reads, {0, geometry.target.layers}, nullptr));
   }
 
   void encodeTargetVerifyBatchPolicy(CommandGraph &graph,
@@ -3099,8 +3250,21 @@ struct Runtime::Impl {
                           std::span<const ModelBatchItem> items, const ops::StepRows &step) {
     std::array<uint32_t, kLaneCount> committed{};
     for (uint32_t lane = 0; lane < entries.size(); ++lane)
-      committed[lane] = static_cast<uint32_t>(items[lane].logicalPosition);
+      committed[lane] = sgfActive() ? sgfSession(entries[lane]->stateLane).frameTokens()
+                                    : static_cast<uint32_t>(items[lane].logicalPosition);
     const auto lanes = static_cast<uint32_t>(entries.size());
+    if (sgfActive()) {
+      const kv::PageStorage &sgfKv = sgfSession(entries[0]->stateLane).storage();
+      for (uint32_t page = 0; page < sgfKv.layout().blockPages(); ++page) {
+        std::array<MetalBuffer, kLaneCount> tables;
+        for (uint32_t lane = 0; lane < lanes; ++lane)
+          tables[lane] = sgfSession(entries[lane]->stateLane).framePageTables()[page];
+        targetModel->addKvPathCommit(graph, sgfKv.layout(), sgfKv.layout().usedSlots(page), sgfKv.extentPages(),
+                                     std::span(tables).first(lanes), std::span(committed).first(lanes), step.laneCap,
+                                     decodeArena->batchSlice(DecodeTensor::RetainedRows, lanes));
+      }
+      return;
+    }
     // One commit a page of a block, each moving the rows of the slots it
     // holds through that page's tables.
     for (uint32_t page = 0; page < kvPages.layout().blockPages(); ++page) {
@@ -3124,6 +3288,7 @@ struct Runtime::Impl {
     buffers.retainedRows = decodeArena->batchSlice(DecodeTensor::RetainedRows, width);
     buffers.laneRows = decodeArena->batchSlice(DecodeTensor::LaneLayout, width);
     buffers.indexLayerBytes = kvPages.indexLayerBytes();
+    buffers.skipBlockIndexer = sgfActive();
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = laneEntry(lanes, lane);
       buffers.auxiliaryIn[lane] = states.current(entry.stateLane).auxiliary;
@@ -3391,6 +3556,11 @@ struct Runtime::Impl {
                               nextLength, items[lane].logicalPosition,
                               nextLength, false, capturesInDecode()));
       entry.generatedTokens += laneResult.retained;
+      if (sgfActive()) {
+        SgfSession &session = sgfSession(entry.stateLane);
+        session.advance(laneResult.retained);
+        session.ingestTokens(output, items[lane].logicalPosition);
+      }
       commitSelected(entry, {targetTokens, laneResult.retained});
       // The mask row after the path of its deepest retained row.
       keepGrammarChain(entry, static_cast<uint32_t>(std::bit_width(laneResult.retainedRows)),
@@ -3535,7 +3705,7 @@ struct Runtime::Impl {
         CommandGraph target = impl_.newGraph(GraphSite::VerifyForward);
         const uint32_t width = static_cast<uint32_t>(lanes_.size());
         impl_.encodeBatchVerifyInput(target, step_,
-                                     anchorPositions(std::span(entries).first(lanes_.size()), items_));
+                                     impl_.anchorPositions(std::span(entries).first(lanes_.size()), items_));
         impl_.encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                    impl_.decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step_.rows);
         impl_.encodeTargetDecodeForward(target, {entries.data(), lanes_.size()}, items_, step_, *reads_);
@@ -3799,6 +3969,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.resident = true;
   entry.images = std::move(images);
   entry.restoredTokens = request.restoredTokens;
+  if (impl_->sgfActive()) impl_->sgfSession(stateLane).reset();
   impl_->bindPenalties(entry, request.prompt);
   auto [_, inserted] = impl_->requests.emplace(request.id, std::move(entry));
   if (!inserted) {
@@ -3901,6 +4072,65 @@ Runtime::prefillAsync(const BatchPlan &plan,
   const QwenPrefillLayers layers = impl_->passLayers(plan);
   const bool begins = !layers.first, ends = layers.end == impl_->geometry.target.layers;
 
+  // Opt-in SGF prefill path: automatically splits long chunks to fit the bounded GPU frame,
+  // folds overflow into pre-RoPE gist wells on GPU, and runs GPU orbital recall at turn end.
+  uint32_t sgfOriginalTokens = 0;
+  ModelBatchItem sgfFinalItem;
+  if (impl_->sgfActive() && begins && ends) {
+    if (items.size() == 1) {
+      Impl::Request &entry = impl_->request(items[0].requestId);
+      SgfSession &session = impl_->sgfSession(entry.stateLane);
+      const uint32_t maxSub = session.compressed()
+                                  ? session.config().absorbBatchTokens
+                                  : std::max(session.config().absorbBatchTokens, session.availableSlots());
+      if (items[0].tokenCount > maxSub) {
+        sgfOriginalTokens = items[0].tokenCount;
+        uint32_t off = 0;
+        while (off < items[0].tokenCount) {
+          const uint32_t curMax = session.compressed()
+                                      ? session.config().absorbBatchTokens
+                                      : std::max(session.config().absorbBatchTokens, session.availableSlots());
+          const uint32_t subLen = std::min(curMax, items[0].tokenCount - off);
+          ModelBatchItem sub = items[0];
+          sub.logicalPosition = items[0].logicalPosition + off;
+          sub.tokenCount = subLen;
+          sub.inputTokens = items[0].inputTokens.subspan(off, subLen);
+          sub.stateCaptures.clear();
+          off += subLen;
+          if (off < items[0].tokenCount) {
+            BatchPlan subPlan = plan;
+            subPlan.items[0].tokenCount = subLen;
+            subPlan.items[0].promptOffset = static_cast<uint32_t>(sub.logicalPosition);
+            auto subRes = prefill(subPlan, std::span<const ModelBatchItem>(&sub, 1));
+            if (!subRes.empty() && !subRes[0].failure.empty()) {
+              subRes[0].consumedPromptTokens = sgfOriginalTokens;
+              return prefillAsync(subPlan, std::span<const ModelBatchItem>(&sub, 1), std::move(completion));
+            }
+          } else {
+            sgfFinalItem = std::move(sub);
+            items = std::span<const ModelBatchItem>(&sgfFinalItem, 1);
+          }
+        }
+      }
+    }
+    const MetalBuffer invFreq = impl_->prefillArena->get(PrefillTensor::TargetInverseFrequencies);
+    const float ropeScale = impl_->geometry.target.ropeScaling.attentionFactor();
+    for (uint32_t lane = 0; lane < items.size(); ++lane) {
+      Impl::Request &entry = impl_->request(items[lane].requestId);
+      SgfSession &session = impl_->sgfSession(entry.stateLane);
+      session.ingestTokens(items[lane].inputTokens, items[lane].logicalPosition);
+      static_cast<void>(session.ensureRoom(impl_->backend, items[lane].tokenCount, invFreq, ropeScale));
+      if (session.compressed() && session.config().recalledBudget > 0 &&
+          items[lane].logicalPosition + items[lane].tokenCount == entry.promptTokens) {
+        const size_t qLen = std::min<size_t>(128, entry.tokens.size());
+        const std::span<const uint32_t> query(entry.tokens.data() + entry.tokens.size() - qLen, qLen);
+        const auto recalled = session.orbital().select(query, session.trueTokens() + items[lane].tokenCount,
+                                                       session.config().windowTokens, session.config().recalledBudget);
+        impl_->rehydrateOrbitalRecords(session, recalled);
+      }
+    }
+  }
+
   std::array<Impl::Request *, kLaneCount> entries{};
   // Each request's draws before the chunk, which a rerun of it restores.
   std::array<uint64_t, kLaneCount> draws{};
@@ -3917,7 +4147,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl_->aneFfn->begin(impl_->aneFfn->steps(totalRows));
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
-  const bool useAneMixer = !impl_->aneFfn && impl_->aneMixer && begins && ends && !reads->active() &&
+  const bool useAneMixer = !impl_->sgfActive() && !impl_->aneFfn && impl_->aneMixer && begins && ends && !reads->active() &&
                            impl_->geometry.prefillChunks >= ops::AneMixer::kSteps && impl_->aneMixer->splits(totalRows);
   impl_->aneMixerActive = false;
   if (useAneMixer) {
@@ -3942,7 +4172,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // has waited for every run of the command.
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());
   Impl *impl = impl_.get();
-  auto finish = [impl, entries, outputs, draws, reads, layers, ends, aneMixerRan,
+  auto finish = [impl, entries, outputs, draws, reads, layers, ends, aneMixerRan, sgfOriginalTokens,
                  items = std::move(copiedItems)](CommandTiming &timing) mutable {
     // A chunk whose Neural Engine work failed holds no usable outputs, and
     // the split has stopped: the GPU runs the chunk again alone, which
@@ -4046,6 +4276,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
         }
       }
       impl->states.swapParity(entry.stateLane);
+      if (impl->sgfActive()) {
+        impl->sgfSession(entry.stateLane).advance(item.tokenCount);
+      }
       entry.draftRebuild.reset();
       QwenLogicalLengths lengths = impl->states.metadata(entry.stateLane).lengths;
       lengths.targetTokens = nextLength;
@@ -4065,7 +4298,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
           item.tokenCount - Impl::captureRows(outputs.captures[lane]);
       impl->states.updateLengths(entry.stateLane, lengths);
       entry.promptComplete = nextLength == entry.promptTokens;
-      ModelStepResult result{entry.id, item.tokenCount, {}, false,
+      ModelStepResult result{entry.id, sgfOriginalTokens ? sgfOriginalTokens : item.tokenCount, {}, false,
                              DecodeStage::Regular, 0, 0};
       if (entry.promptComplete && !entry.replayingGeneration) {
         entry.pendingToken.reset();
@@ -4299,6 +4532,14 @@ Runtime::decodeAsync(const BatchPlan &plan,
     maximumRetained[lane] = laneResult.maximumRetained;
   }
 
+  if (impl_->sgfActive()) {
+    const MetalBuffer invFreq = impl_->prefillArena->get(PrefillTensor::TargetInverseFrequencies);
+    const float ropeScale = impl_->geometry.target.ropeScaling.attentionFactor();
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      static_cast<void>(
+          impl_->sgfSession(requests[lane]->stateLane).ensureRoom(impl_->backend, step.laneCap, invFreq, ropeScale));
+    }
+  }
   const std::span<Impl::Request *const> entries(requests.data(), width);
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
@@ -4347,7 +4588,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // rows of the decode arena and nothing a lane keeps.
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
   const auto targetPart = [&] {
-    impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
+    impl_->encodeBatchVerifyInput(target, step, impl_->anchorPositions(entries, items));
     impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
     impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);

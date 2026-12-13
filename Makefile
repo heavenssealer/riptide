@@ -288,6 +288,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/RoPE.cpp \
 	runtime/ops/RowCopy.cpp \
 	runtime/ops/Sampling.cpp \
+	runtime/ops/SgfField.cpp \
 	runtime/ops/StateCodec.cpp \
 	runtime/ops/Vision.cpp \
 	runtime/metal/DeviceCapabilities.cpp \
@@ -311,6 +312,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/DiskSpace.cpp \
 	runtime/engine/StateCache.cpp \
 	runtime/model/DraftContextPlan.cpp \
+	runtime/model/OrbitalMemory.cpp \
+	runtime/model/SgfSession.cpp \
 	runtime/engine/Protocol.cpp \
 	runtime/engine/NativeRuntime.cpp \
 	runtime/engine/NativeArguments.cpp \

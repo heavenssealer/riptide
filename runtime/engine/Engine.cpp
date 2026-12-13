@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -30,6 +31,11 @@ constexpr std::string_view kKvUnreadableMessage =
 constexpr std::string_view kDiskQuotaTimeoutMessage =
     "the SSD cache's room for active KV did not become available within the resource wait "
     "limit: other long requests hold it";
+
+bool sgfKvEnabled() noexcept {
+  const char *v = std::getenv("SPLASH_SGF_KV");
+  return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+}
 
 // `item` reads the page table its lane's cut gave it (Cache::cutPageTable).
 void setPageTable(ModelBatchItem &item, PageTableView pageTable) {
@@ -988,8 +994,11 @@ bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
-  CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
-                                     active.admissionProbe ? &*active.admissionProbe : nullptr);
+  const bool sgfEnabled = sgfKvEnabled();
+  CacheLookup lookup = sgfEnabled
+                           ? CacheLookup{}
+                           : cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
+                                           active.admissionProbe ? &*active.admissionProbe : nullptr);
   // Only unstarted requests wait for a resident producer. Recheck planned
   // boundaries each step so producer loss leaves no stale dependency or lease.
   if (!resuming && pendingSharedPrefill(active, lookup.resumeBoundary())) {
@@ -1075,7 +1084,7 @@ bool Engine::admit(Request &active, double now) {
   cache_.beginRequest(requestId, active.kvMode);
   active.lane = *state.admission.lane;
   active.admission = ++admissions_;
-  if (droppedLease)
+  if (droppedLease && !sgfEnabled)
     lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request));
   // The commitment covers the chain it restores too, once the lookup is
   // final, beside the copies on it the quota counts once the start holds
@@ -1295,6 +1304,9 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   if (!active.stateBoundaries.empty() || active.stateBoundaryCursor != 0) {
     throw std::logic_error("request already has a composite-state plan");
   }
+  if (sgfKvEnabled()) {
+    return pendingDraftStatePlan(active, stateBoundary);
+  }
   const uint32_t latestReplayBoundary = replayStateBoundary(active);
   // Plan draft windows before prefill; arbitrary chunk ends do not carry a
   // complete draft state, the point the lane resumes from does. Progress
@@ -1406,6 +1418,10 @@ bool Engine::retireCheckpoint(Request &active) {
 }
 
 void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
+  if (sgfKvEnabled()) {
+    active.publishedTokens = std::max(active.publishedTokens, committedTokens);
+    return;
+  }
   // A replay after a suspension finds the blocks the request published
   // before as its own; only those past them can be another request's.
   const uint32_t replayed = std::min(committedTokens, active.publishedTokens);
@@ -1768,7 +1784,8 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
   }
   // A decoding lane reserves the state its cycle captures
   // (reserveReplyCapture), which takes what frees at once once a page.
-  for (size_t index = 0; !prefill && plan.decodeStage == DecodeStage::Regular && index < plan.items.size();
+  for (size_t index = 0; !sgfKvEnabled() && !prefill && plan.decodeStage == DecodeStage::Regular &&
+                         index < plan.items.size();
        ++index)
     reserveReplyCapture(request(plan.items[index].requestId), states[index], captures[index], supersedes);
   // The items come last: making room for a state's buffers may move KV

@@ -122,7 +122,8 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       step.scratch = steps_.verifyScratch(decodeStorageRows(geometry_.lanes));
       std::array<uint32_t, ExecutionLimits::maximumBatchWidth> positions{};
       for (uint32_t lane = 0; lane < d->step.lanes; ++lane)
-        positions[lane] = static_cast<uint32_t>(step.chunks[lane].committed_tokens);
+        positions[lane] = static_cast<uint32_t>(
+            step.sequences[lane].pleLogicalPosition.value_or(step.chunks[lane].committed_tokens));
       step.laneBlocks = steps_.verifyBlocks(std::span(positions).first(d->step.lanes));
     } else {
       step.scratch = steps_.prefillScratch(index);
@@ -508,6 +509,10 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
 // before it.
 std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &step,
                                                                 const Qwen4IndexerWeights &indexer) const {
+  if (std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &s) {
+        return s.sgfField != nullptr || s.skipBlockIndexer;
+      }))
+    return std::vector<ops::AttentionBlocks>(step.sequences.size());
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Qwen4Scratch &h = step.scratch;
   const ops::Linear &linear = this->linear(step);
@@ -600,6 +605,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const uint32_t layer = step.attentionLayer, topBlocks = weights_.layout.indexerTopBlocks;
   const uint32_t keyWidth = geometry_.indexerHeadDimension, queryWidth = geometry_.indexerHeads * keyWidth;
   const uint32_t lanes = d.step.lanes, laneCap = d.step.laneCap;
+  if (std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &s) { return s.sgfField != nullptr; }))
+    return std::vector<ops::AttentionBlocks>(lanes, {h.qsaLists, h.qsaListCounts, 0, 0});
   addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows);
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> firstPositions{};
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> indexTables;
@@ -677,6 +684,7 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
                                  buffers.laneRows, rows);
   // Each lane's blocks its accepted path completes into the index, and its
   // QSA pending keys after the path.
+  if (buffers.skipBlockIndexer) return;
   const uint32_t layers = geometry_.kvLayout.attentionLayers;
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> in, out;
   for (uint32_t lane = 0; lane < lanes; ++lane) {

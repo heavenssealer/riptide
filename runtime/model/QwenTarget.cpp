@@ -10,6 +10,7 @@
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
+#include "ops/SgfField.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -341,8 +342,12 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
         attended[index].list = blocks[index].list;
       }
     }
-    for (size_t index = 0; index < sequences.size(); ++index)
-      histories[index] = {step.kvLayers[layer], pageTables[index], attended[index]};
+    for (size_t index = 0; index < sequences.size(); ++index) {
+      const ops::SgfField *sgf = step.sequences[index].sgfField;
+      histories[index] = {step.kvLayers[layer], pageTables[index], attended[index],
+                          sgf ? sgf->layerWellBias(layer) : metal::MetalBuffer{},
+                          sgf ? sgf->wellBiasStride() : 0u};
+    }
   } else {
     for (size_t index = 0; index < step.sequences.size(); ++index) {
       const QwenTargetPrefillSequence &sequence = step.sequences[index];
@@ -351,7 +356,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
           step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
                                kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
                                {pageTables[index], step.kvLayers[layer]});
-      histories[index] = {history.kv, history.table, blocks.empty() ? ops::AttentionBlocks{} : blocks[index]};
+      const ops::SgfField *sgf = sequence.sgfField;
+      histories[index] = {history.kv, history.table, blocks.empty() ? ops::AttentionBlocks{} : blocks[index],
+                          sgf ? sgf->layerWellBias(layer) : metal::MetalBuffer{},
+                          sgf ? sgf->wellBiasStride() : 0u};
     }
   }
   // Only each sequence's last row is read (planOutputRows): the tile that
@@ -434,7 +442,10 @@ void QwenTarget::addPrefillMixerCore(PrefillStep &step, const QwenAttentionWeigh
         step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
                              kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
                              {pageTables[index], step.kvLayers[layer]});
-    histories[index] = {history.kv, history.table, blocks.empty() ? ops::AttentionBlocks{} : blocks[index]};
+    const ops::SgfField *sgf = sequence.sgfField;
+    histories[index] = {history.kv, history.table, blocks.empty() ? ops::AttentionBlocks{} : blocks[index],
+                        sgf ? sgf->layerWellBias(layer) : metal::MetalBuffer{},
+                        sgf ? sgf->wellBiasStride() : 0u};
   }
   const ops::AttentionPlan &plan = variant.windowTokens ? *step.windowedAttention : *step.attention;
   static_cast<void>(ops::PagedAttention::addAttention(

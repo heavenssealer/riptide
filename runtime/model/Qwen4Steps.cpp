@@ -281,9 +281,10 @@ std::vector<Qwen4Blocks> Qwen4Steps::preparePrefill(uint32_t index, const QwenTa
   for (size_t at = 0; at < chunk.sequences.size(); ++at) {
     const QwenTargetPrefillSequence &sequence = chunk.sequences[at];
     const uint64_t position = sequence.chunk.committed_tokens;
-    qwen4PleRows(weights_, position, sequence.tokens, sequence.request.tokens,
+    const uint64_t plePos = sequence.pleLogicalPosition.value_or(position);
+    qwen4PleRows(weights_, plePos, sequence.tokens, sequence.request.tokens,
                  indices + uint64_t{sequence.rowBegin} * geometry_.pleHeads());
-    if (blocks[at].count)
+    if (blocks[at].count && !sequence.sgfField && !sequence.skipBlockIndexer)
       writeBlocks(position, sequence.rows, sequence.request, contents<BlockIndexerBlock>(blocks[at].records));
   }
   // A chunk's rows at once, so that its lanes share their rows.
@@ -308,7 +309,7 @@ void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
   for (const QwenTargetPrefillSequence *sequence : last) {
     if (!sequence) continue;
     const std::span<const uint32_t> prompt = sequence->request.tokens;
-    const uint64_t from = sequence->chunk.committed_tokens + sequence->rows;
+    const uint64_t from = sequence->pleLogicalPosition.value_or(sequence->chunk.committed_tokens) + sequence->rows;
     const uint64_t end = std::min<uint64_t>(prompt.size(), from + budget);
     if (from >= end) continue;
     const size_t base = ahead_.size();

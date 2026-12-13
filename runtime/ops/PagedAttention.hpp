@@ -154,11 +154,14 @@ struct AttentionBlocks final {
 
 // Where a sequence's attention reads its history: the layer's pages, placed
 // in the pool's extents by `kv`, through `pageTable`, and for a sparse plan
-// its block lists.
+// its block lists. Optional `wellBias` (per-KV-head log-mass logit biases
+// indexed by frame slot) activates the opt-in SGF well-bias attention kernel.
 struct AttentionHistory final {
   SplashKvLayer kv{};
   metal::MetalBuffer pageTable;
   AttentionBlocks blocks{};
+  metal::MetalBuffer wellBias{};
+  uint32_t wellBiasStride = 0;
 };
 
 // A command's rows as its sequences hold them: `rows` packed rows, sequence

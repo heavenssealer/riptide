@@ -59,13 +59,15 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
 // masked to its path's rows of its block and, through a list, to those its
 // row mask holds (`attended`). Takes 32 x G threads; every thread reaches
 // each barrier.
-template <uint KVHeads, uint QueryHeadsPerKVHead, typename CacheElement, bool Located = false>
+template <uint KVHeads, uint QueryHeadsPerKVHead, typename CacheElement, bool Located = false,
+          bool HasWellBias = false>
 __attribute__((always_inline)) inline void sparse_tile(
     device const bfloat *tile_queries, device const SplashKvPage *page_table, SplashKvLayer kv, uint kv_head,
     uint first_position, uint active_rows, device const uint *list, uint count, device const uint *locations,
     device const SplashKvPage *location_pages, uint splits, uint split, device float *partials,
     device float *statistics, ulong slot, threadgroup SparseScratch<CacheElement> &scratch,
-    SplashAttentionTree tree, device const uint *attended, uint sg, uint lane) {
+    SplashAttentionTree tree, device const uint *attended, uint sg, uint lane,
+    device const float *well_bias = nullptr, uint well_bias_stride = 0) {
   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
   constexpr uint G = QueryHeadsPerKVHead;
   constexpr uint M = 8 * G;
@@ -160,15 +162,30 @@ __attribute__((always_inline)) inline void sparse_tile(
       device const CacheElement *key_rows[4];
       float key_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
       float value_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+      float bias_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      (void)bias_val;
+      (void)well_bias;
+      (void)well_bias_stride;
 #pragma unroll
       for (uint s = 0; s < 4; ++s) {
         const uint token = page_token(fm, s), slot_index = token / BlockTokens;
         const uint entry = scratch.entries[slot_index];
         const bool valid = entry != SplashSparseNoEntry;
         const uint position = (entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) * BlockTokens + token % BlockTokens;
-        allowed[s] = bool2(valid && ((entry >> tile_row.x) & 1u) && position < causal_end.x &&
+        bool bias_active = true;
+        if constexpr (HasWellBias) {
+          if (valid && well_bias != nullptr && position < well_bias_stride) {
+            const float b = well_bias[ulong(kv_head) * well_bias_stride + position];
+            if (b <= -1e8f) {
+              bias_active = false;
+            } else {
+              bias_val[s] = b;
+            }
+          }
+        }
+        allowed[s] = bool2(valid && bias_active && ((entry >> tile_row.x) & 1u) && position < causal_end.x &&
                                (position < anchor.x || ((ancestors.x >> min(position - anchor.x, 31u)) & 1u)),
-                           valid && ((entry >> tile_row.y) & 1u) && position < causal_end.y &&
+                           valid && bias_active && ((entry >> tile_row.y) & 1u) && position < causal_end.y &&
                                (position < anchor.y || ((ancestors.y >> min(position - anchor.y, 31u)) & 1u)));
         key_rows[s] = nullptr;
         if (valid && (entry & sg_row_mask) != 0) {
@@ -226,6 +243,8 @@ __attribute__((always_inline)) inline void sparse_tile(
         if constexpr (Quantized)
           score *= key_scale[s];
         score *= 0.0625f;
+        if constexpr (HasWellBias)
+          score += bias_val[s];
         scores[s] = float2(allowed[s].x ? score.x : -INFINITY, allowed[s].y ? score.y : -INFINITY);
         local_max = max(local_max, scores[s]);
       }

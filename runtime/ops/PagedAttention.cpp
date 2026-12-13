@@ -1,5 +1,6 @@
 #include "ops/PagedAttention.hpp"
 
+#include "metal/abi/SgfField.h"
 #include "ops/AttentionPlanning.hpp"
 #include "ops/BufferExtent.hpp"
 #include "ops/LaneBindings.hpp"
@@ -493,6 +494,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     // them, of which it reads nothing.
     split.insert(split.end(), {rows.tree ? rows.tree : partials, rows.layout});
     metal::BufferList reduce{partials, statistics, gates, output.hidden, tableInput, tableSums, rows.layout};
+    metal::MetalBuffer wellBias{};
+    uint32_t wellBiasStride = 0;
     if (plan.sparse) {
       // Without lists, or without tree rows for the row masks, a sparse
       // kernel binds another buffer of the dispatch for them, of which it
@@ -502,11 +505,28 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       const metal::MetalBuffer &rowMasks = blocks.stride && rows.tree ? blocks.rowMasks : partials;
       split.insert(split.end(), {lists, counts, rowMasks});
       if (blocks.locations) split.insert(split.end(), {blocks.locations, blocks.locationPages});
+      for (uint32_t d = 0; d < dispatch.sequences; ++d) {
+        const AttentionHistory &history = histories[dispatch.sequence[d]];
+        if (history.wellBias && history.wellBiasStride) {
+          wellBias = history.wellBias;
+          wellBiasStride = history.wellBiasStride;
+          break;
+        }
+      }
       reduce.push_back(counts);
     }
     if (plan.sinks) reduce.push_back(sinks);
-    graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
-              plan.splitGroups(dispatch), plan.splitThreads());
+    if (wellBias && plan.sparse && !blocks.locations) {
+      split.push_back(std::move(wellBias));
+      const SplashSgfAttentionParams sgfParams{params, wellBiasStride, 0};
+      const std::string wellBiasPipeline =
+          kernelName(kernelFormat(plan.layout) + "_sparse_sgf_wellbias", kernel.suffix);
+      const metal::DispatchSize wellBiasThreads{uint64_t{32} * (plan.queryHeads / plan.layout.kvHeads), 1, 1};
+      graph.add(wellBiasPipeline, std::move(split), sgfParams, plan.splitGroups(dispatch), wellBiasThreads);
+    } else {
+      graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
+                plan.splitGroups(dispatch), plan.splitThreads());
+    }
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
     return slot;
   };

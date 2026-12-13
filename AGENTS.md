@@ -113,6 +113,7 @@ Hard-won hardware findings from v1 → v3.1 — consult these before proposing k
 - `SPLASH_M1_KITANI_OPT`, `SPLASH_M1_PAIR_Q4K`, `SPLASH_M1_SHUFFLE_Q4K` — Apple7 Q4_K/Q6_K Kitani MoE toggles.
 - `SPLASH_Q80_MOE`, `SPLASH_Q80_LT16F`, `SPLASH_Q80_NF4` — Apple7 Q8_0 MoE, fused HyperLow, and NF=4 LM head toggles.
 - `SPLASH_MOE_SPEC_BUDGET` — Opt-in Anchor-Exact MoE-Spec budget (`0` = exact routing, default).
+- `SPLASH_SGF_KV` — Opt-in GPU-native Semantic Gravity Fields (`0` = stock paged KV, default; `1` = bounded O(1) pre-RoPE Metal gist field + frame RoPE + Tier-2 Orbital Memory). Optional tuning: `SPLASH_SGF_WELLS` (default `1024`), `SPLASH_SGF_WINDOW` (`512`), `SPLASH_SGF_RECALL` (`256`), `SPLASH_SGF_ANCHOR` (`128`), `SPLASH_SGF_ABSORB_BATCH` (`512`), `SPLASH_SGF_MASS_BIAS` (`1.0`), `SPLASH_SGF_DISK_DIR`.
 - `SPLASH_ENGINE_STOPPED_BY_PARENT` — Internal lifecycle signal from parent server process.
 
 ---

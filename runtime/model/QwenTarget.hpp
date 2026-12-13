@@ -28,6 +28,8 @@
 namespace splash::ops {
 class AneFfn;
 class AneMixer;
+class SgfField;
+struct PrefillFfnBuffers;
 } // namespace splash::ops
 
 namespace splash::kv {
@@ -295,6 +297,13 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+  // Opt-in GPU Semantic Gravity Field bound to this sequence (null when disabled).
+  const ops::SgfField *sgfField = nullptr;
+  // Skip QSA block-indexer dispatches (set for SGF frame and SGF orbital rehydration).
+  bool skipBlockIndexer = false;
+  // When set (SGF), PLE n-gram hashing indexes request.tokens at this true logical position
+  // instead of chunk.committed_tokens (which holds the bounded frame position).
+  std::optional<uint64_t> pleLogicalPosition;
 };
 
 struct QwenTargetPrefillBuffers final {
@@ -404,6 +413,8 @@ struct QwenTargetCommitBuffers final {
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> auxiliaryOut;
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> indexTables;
   uint32_t indexLayerBytes = 0;
+  // Set when SGF attends densely over a bounded frame without QSA block indexing.
+  bool skipBlockIndexer = false;
 };
 
 // The state after the first rows of the path a lane accepted of its verify,
