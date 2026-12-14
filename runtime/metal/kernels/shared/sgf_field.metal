@@ -518,23 +518,25 @@ kernel void sgf_merge_batch_d256(device half *wells_k [[buffer(0)]],
   threadgroup float red[8];
   threadgroup float sg_best_c[8];
   threadgroup uint sg_best_i[8];
-  threadgroup uint pair_a[128];
-  threadgroup uint pair_b[128];
+  threadgroup uint pair_a[1024];
+  threadgroup uint pair_b[1024];
   threadgroup uint shared_scalar[4];
 
   const bool final_pass = (p.pad0 != 0u);
   const uint need = n - p.budget;
 
-  // Step 1: Find global minimum nn_cost across [0, n) in parallel.
+  // Step 1: Find global minimum nn_cost across [0, n) and clear dirty flags in parallel.
   float local_min = INFINITY;
   uint local_min_i = 0u;
   for (uint i = tid; i < n; i += 256u) {
+    dirty[i] = 0u;
     const float c = nn_c[i];
     if (c < local_min || (c == local_min && i < local_min_i)) {
       local_min = c;
       local_min_i = i;
     }
   }
+  threadgroup_barrier(mem_flags::mem_device);
   for (uint off = 16u; off > 0u; off >>= 1u) {
     const float oc = simd_shuffle_xor(local_min, off);
     const uint oi = simd_shuffle_xor(local_min_i, off);
@@ -562,20 +564,62 @@ kernel void sgf_merge_batch_d256(device half *wells_k [[buffer(0)]],
     shared_scalar[0] = bi;
     uint pc_local = 0u;
 
-    // Collect strictly disjoint reciprocal (mutual) nearest-neighbor pairs: nn[i]==j && nn[j]==i (i < j).
-    // When more mutual pairs exist than `need`, keep only those close to the global min cost so
-    // distinctive outlier wells are never merged ahead of redundant clusters!
-    const float cost_cap = (need >= 64u) ? max(bc * 4.0f + 0.05f, 0.25f) : (bc * 1.25f + 1e-4f);
-    const uint max_pairs = min(need, 128u);
+    // Collect strictly vertex-disjoint pairs in priority order:
+    //   1) Reciprocal (mutual) nearest-neighbor pairs: nn[i]==j && nn[j]==i
+    //   2) Directed + star-sibling pairs (when many new tokens point to the same heavy well,
+    //      pair siblings targeting the same cluster so every round halves excess without falling
+    //      into the serial fallback, while still protecting high-cost outlier needles!).
+    // `dirty[k]` bit 0 = vertex claimed/waiting; bits 1..31 = (waiter_idx + 1) parked on target k.
+    const float cost_cap = (need >= 64u) ? max(bc * 3.0f + 0.05f, 0.25f) : (bc * 1.25f + 1e-4f);
+    const uint max_pairs = min(need, 1024u);
     for (uint i = 0; i < n && pc_local < max_pairs; ++i) {
       const uint j = nn_i[i];
       if (j > i && j < n && nn_i[j] == i && nn_c[i] <= cost_cap) {
         pair_a[pc_local] = i;
         pair_b[pc_local] = j;
         ++pc_local;
+        dirty[i] |= 1u;
+        dirty[j] |= 1u;
       }
     }
-    // Always merge at least the global minimum pair if no reciprocal pair met the cap.
+    if (need >= 32u && pc_local < max_pairs) {
+      const float tier_caps[3] = {
+          cost_cap,
+          max(bc * 6.0f + 0.20f, 0.65f),
+          max(bc * 12.0f + 0.50f, 1.25f),
+      };
+      const uint tier_count = (need >= 128u) ? 3u : 2u;
+      for (uint tier = 0; tier < tier_count && pc_local < max_pairs; ++tier) {
+        if (tier == 2u && pc_local * 2u >= max_pairs) break;
+        const float cap = tier_caps[tier];
+        for (uint i = 0; i < n && pc_local < max_pairs; ++i) {
+          if ((dirty[i] & 1u) != 0u) continue;
+          const uint j = nn_i[i];
+          if (j >= n || j == i || nn_c[i] > cap) continue;
+          if ((dirty[j] & 1u) == 0u) {
+            pair_a[pc_local] = min(i, j);
+            pair_b[pc_local] = max(i, j);
+            ++pc_local;
+            dirty[i] |= 1u;
+            dirty[j] |= 1u;
+          } else {
+            const uint w_plus_1 = (dirty[j] >> 1u);
+            if (w_plus_1 == 0u) {
+              dirty[i] |= 1u;
+              dirty[j] = (dirty[j] & 1u) | ((i + 1u) << 1u);
+            } else {
+              const uint w = w_plus_1 - 1u;
+              pair_a[pc_local] = min(w, i);
+              pair_b[pc_local] = max(w, i);
+              ++pc_local;
+              dirty[j] &= 1u;
+              dirty[i] |= 1u;
+            }
+          }
+        }
+      }
+    }
+    // Always merge at least the global minimum pair if no pair met the cap.
     if (pc_local == 0u) {
       uint bj = nn_i[bi];
       if (bj >= n || bj == bi) bj = (bi == 0u) ? 1u : 0u;

@@ -248,8 +248,12 @@ std::vector<OrbitalRecallRecord> OrbitalMemory::select(std::span<const uint32_t>
     return records_[a.first].truePosition > records_[b.first].truePosition;
   });
 
-  // Pack selected records up to maxRecallTokens.
+  // Pack selected records up to maxRecallTokens, appending a short continuation suffix
+  // from the immediately following contiguous record so facts/keys spanning a 48-token
+  // record boundary are never truncated.
+  constexpr uint32_t kBoundarySuffixTokens = 16;
   uint32_t budgetLeft = maxRecallTokens;
+  std::unordered_set<uint32_t> selectedIds;
   for (const auto &[recId, score] : ranked) {
     const RecordMeta &meta = records_[recId];
     if (meta.recordLen > budgetLeft) continue;
@@ -259,8 +263,24 @@ std::vector<OrbitalRecallRecord> OrbitalMemory::select(std::span<const uint32_t>
     out.turnId = meta.turnId;
     out.score = score;
     loadRecordTokens(meta, out.prefixTokens, out.recordTokens);
-    result.push_back(std::move(out));
     budgetLeft -= meta.recordLen;
+    selectedIds.insert(recId);
+
+    if (budgetLeft > 0 && recId + 1 < records_.size() && !selectedIds.contains(recId + 1)) {
+      const RecordMeta &nextMeta = records_[recId + 1];
+      if (nextMeta.truePosition == meta.truePosition + meta.recordLen && nextMeta.truePosition < windowStart) {
+        const uint32_t suffixLen = std::min({kBoundarySuffixTokens, nextMeta.recordLen, budgetLeft});
+        if (suffixLen > 0) {
+          std::vector<uint32_t> nextPrefix, nextRec;
+          loadRecordTokens(nextMeta, nextPrefix, nextRec);
+          out.recordTokens.insert(out.recordTokens.end(), nextRec.begin(),
+                                  nextRec.begin() + static_cast<std::ptrdiff_t>(suffixLen));
+          budgetLeft -= suffixLen;
+        }
+      }
+    }
+
+    result.push_back(std::move(out));
     if (budgetLeft < 16) break;
   }
 

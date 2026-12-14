@@ -54,7 +54,7 @@ SgfConfig SgfConfig::fromEnvironment() {
   cfg.gistBudget = alignUpPage(parseEnvU32("SPLASH_SGF_WELLS", cfg.gistBudget, 64, 4096));
   cfg.recalledBudget = alignUpPage(parseEnvU32("SPLASH_SGF_RECALL", cfg.recalledBudget, 0, 1024));
   cfg.windowTokens = alignUpPage(parseEnvU32("SPLASH_SGF_WINDOW", cfg.windowTokens, 64, 2048));
-  cfg.absorbBatchTokens = alignUpPage(parseEnvU32("SPLASH_SGF_ABSORB_BATCH", cfg.absorbBatchTokens, 64, 1024));
+  cfg.absorbBatchTokens = alignUpPage(parseEnvU32("SPLASH_SGF_ABSORB_BATCH", cfg.absorbBatchTokens, 64, 2048));
   cfg.massBiasScale = parseEnvF32("SPLASH_SGF_MASS_BIAS", cfg.massBiasScale, 0.0F, 2.0F);
   cfg.alphaMass = parseEnvF32("SPLASH_SGF_ALPHA_MASS", cfg.alphaMass, 0.0F, 5.0F);
   cfg.alphaHeat = parseEnvF32("SPLASH_SGF_ALPHA_HEAT", cfg.alphaHeat, 0.0F, 5.0F);
@@ -230,13 +230,13 @@ void SgfField::addMerge(metal::CommandGraph &graph, uint32_t absorbedCount) cons
             {wellsK_, wellsV_, wellsMeta_, topicCentroids_, topicCounts_, headStates_}, params,
             {layout_.kvHeads, layout_.attentionLayers, 1}, {layout_.headDimension, 1, 1});
 
-  // Step 2: Run 4 massively-parallel reciprocal-NN merge rounds across all GPU cores.
+  // Step 2: Run massively-parallel reciprocal-NN merge rounds across all GPU cores.
   // Each kernel early-outs immediately once count <= budget; the final pass finishes any
   // remaining tail with exact incremental NN merging.
-  constexpr uint32_t kRounds = 4;
-  for (uint32_t round = 0; round < kRounds; ++round) {
+  const uint32_t rounds = std::clamp((absorbedCount + 255u) / 256u + 2u, 4u, 8u);
+  for (uint32_t round = 0; round < rounds; ++round) {
     SplashSgfMergeParams roundParams = params;
-    roundParams.pad0 = (round + 1 == kRounds) ? 1u : 0u;
+    roundParams.pad0 = (round + 1 == rounds) ? 1u : 0u;
     graph.add("sgf_build_nn_d256", {wellsK_, wellsMeta_, nnIdx_, nnCost_, headStates_}, roundParams,
               {maxWells_, layout_.kvHeads, layout_.attentionLayers}, {layout_.headDimension, 1, 1});
     graph.add("sgf_merge_batch_d256",

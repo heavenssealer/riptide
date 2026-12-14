@@ -23,7 +23,7 @@ struct SgfConfig final {
   uint32_t gistBudget = 1024;        // Max merged wells per (layer, kv_head), multiple of 32
   uint32_t recalledBudget = 256;     // Max orbital-recalled tokens per turn, multiple of 32
   uint32_t windowTokens = 512;       // Exact recent window tokens, multiple of 32
-  uint32_t absorbBatchTokens = 512;  // Staging headroom per absorb pass, multiple of 32
+  uint32_t absorbBatchTokens = 1024; // Staging headroom per absorb pass, multiple of 32 (enables ANE mixer >= 768)
   float massBiasScale = 1.0F;        // Multiplier on log(mass) attention logit bias
   float alphaMass = 0.25F;           // Heavy-well merge protection
   float alphaHeat = 0.20F;           // Active-read heat merge protection

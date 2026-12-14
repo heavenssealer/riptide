@@ -4150,7 +4150,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl_->aneFfn->begin(impl_->aneFfn->steps(totalRows));
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
-  const bool useAneMixer = !impl_->sgfActive() && !impl_->aneFfn && impl_->aneMixer && begins && ends && !reads->active() &&
+  const bool useAneMixer = !impl_->aneFfn && impl_->aneMixer && begins && ends && !reads->active() &&
                            impl_->geometry.prefillChunks >= ops::AneMixer::kSteps && impl_->aneMixer->splits(totalRows);
   impl_->aneMixerActive = false;
   if (useAneMixer) {
