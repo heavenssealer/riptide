@@ -1497,7 +1497,7 @@ struct Runtime::Impl {
   // A decode command's reads of spilled K/V: the null one unless a lane's
   // pages hold only their index.
   [[nodiscard]] std::shared_ptr<SpilledKvReads> decodeReads(std::span<const ModelBatchItem> items) const {
-    if (std::ranges::none_of(items, readsSpilledKv))
+    if (sgfActive() || std::ranges::none_of(items, readsSpilledKv))
       return std::make_shared<SpilledKvReads>();
     std::vector<std::shared_ptr<const KvPageSources>> lanes;
     for (const ModelBatchItem &item : items)
@@ -1512,6 +1512,8 @@ struct Runtime::Impl {
   // indexPageLanes), over the attention layers of the command's `layers`.
   [[nodiscard]] std::shared_ptr<SpilledKvReads> prefillReads(std::span<const ModelBatchItem> items,
                                                              QwenPrefillLayers layers) {
+    if (sgfActive())
+      return std::make_shared<SpilledKvReads>();
     const auto streamed = std::ranges::find_if(items, readsSpilledKv);
     if (streamed == items.end())
       return std::make_shared<SpilledKvReads>();
@@ -3627,7 +3629,8 @@ struct Runtime::Impl {
       std::array<uint64_t, kLaneCount> contexts{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         laneRows[lane] = lanes[lane].rows.rows;
-        contexts[lane] = items[lane].logicalPosition;
+        contexts[lane] = sgfActive() ? uint64_t{sgfSession(lanes[lane].request->stateLane).frameTokens()}
+                                     : items[lane].logicalPosition;
       }
       stepCosts->observeContext(step, std::span(laneRows).first(items.size()),
                                 std::span(contexts).first(items.size()), sampled());
@@ -4436,6 +4439,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   std::vector<Impl::DecodeLaneResult> lanes(width);
   std::array<Impl::Request *, kLaneCount> requests{};
   std::array<uint64_t, kLaneCount> logicalPositions{};
+  std::array<uint64_t, kLaneCount> stepHistoryPositions{};
   std::array<uint32_t, kLaneCount> maximumRetained{}, depths{}, holds{};
   std::array<Impl::LaneProposals, kLaneCount> proposals{};
   std::vector<std::vector<float>> curves(width);
@@ -4488,10 +4492,12 @@ Runtime::decodeAsync(const BatchPlan &plan,
     holds[lane] = 1 + (proposals[lane].forced ? std::min(proposals[lane].chain, depths[lane]) : depths[lane]);
     requests[lane] = &entry;
     logicalPositions[lane] = item.logicalPosition;
+    stepHistoryPositions[lane] =
+        impl_->sgfActive() ? uint64_t{impl_->sgfSession(entry.stateLane).frameTokens()} : item.logicalPosition;
   }
   // The cycle's rows, which every one of its commands lays out alike.
   const StepCosts::Choice choice = impl_->chooseStep(curves, std::span(holds).first(width),
-                                                     std::span(logicalPositions).first(width), constrained);
+                                                     std::span(stepHistoryPositions).first(width), constrained);
   const ops::StepRows step = choice.step;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   if ((impl_->stepCosts || impl_->costLine) && !impl_->forcedStep) {
