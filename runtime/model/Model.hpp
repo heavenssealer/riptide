@@ -1044,6 +1044,12 @@ public:
   // default.
   [[nodiscard]] virtual uint32_t prefillTailAlignment() const noexcept { return 0; }
   virtual void end(uint64_t requestId) = 0;
+  // Opt-in SGF multi-turn continuation: returns the exact committed token prefix
+  // length if a warm idle SGF session matches a strict prefix of `prompt`, else 0.
+  [[nodiscard]] virtual uint32_t sgfContinuationPrefix(std::span<const uint32_t> prompt) const {
+    static_cast<void>(prompt);
+    return 0;
+  }
 };
 
 // Adds startup warmup and observability to the model interface.

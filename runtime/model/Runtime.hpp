@@ -84,6 +84,7 @@ public:
   telemetry() const noexcept override;
   void setAneFfn(ops::AneFfn *split) override;
   void setAneMixer(ops::AneMixer *mixer) override;
+  [[nodiscard]] uint32_t sgfContinuationPrefix(std::span<const uint32_t> prompt) const override;
   void withPrefillFfn(const PrefillFfnUse &use) override;
 
 private:

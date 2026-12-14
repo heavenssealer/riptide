@@ -995,6 +995,9 @@ bool Engine::admit(Request &active, double now) {
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
   const bool sgfEnabled = sgfKvEnabled();
+  const uint32_t sgfPrefix = (sgfEnabled && !resuming && active.request.images.empty())
+                                 ? model_.sgfContinuationPrefix(modelRequest.prompt)
+                                 : 0u;
   CacheLookup lookup = sgfEnabled
                            ? CacheLookup{}
                            : cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
@@ -1047,7 +1050,7 @@ bool Engine::admit(Request &active, double now) {
   }
   modelRequest.maxNewTokens = active.outputLimit;
   const auto begin = [&] {
-    modelRequest.restoredTokens = lookup.resumeBoundary();
+    modelRequest.restoredTokens = sgfPrefix ? sgfPrefix : lookup.resumeBoundary();
     return resuming ? model_.resume(modelRequest) : model_.begin(modelRequest);
   };
   auto state = allocate(begin, spec, Refusal::Waits);
@@ -1096,7 +1099,7 @@ bool Engine::admit(Request &active, double now) {
     waitForResources(active, now, {.diskQuota = true});
     return false;
   }
-  const uint32_t resumeBoundary = lookup.resumeBoundary();
+  const uint32_t resumeBoundary = sgfPrefix ? sgfPrefix : lookup.resumeBoundary();
   active.diskRestoredTokens = cache_.diskOnlyTokens(chainEnd(lookup));
   // The matched chain first, then the first work's pages for a lane that
   // will not go through ordinary prefill admission before it runs: one
@@ -1154,15 +1157,15 @@ bool Engine::admit(Request &active, double now) {
         std::move(lookup), std::move(draft), std::move(transfer)});
     return true;
   }
-  completeAdmission(active, lookup, std::move(draft));
+  completeAdmission(active, lookup, std::move(draft), sgfPrefix);
   return true;
 }
 
 void Engine::completeAdmission(Request &active, CacheLookup &lookup,
-                                DraftContextPlan draft) {
+                                DraftContextPlan draft, uint32_t sgfResumeBoundary) {
   const bool resuming = scheduler_.suspended(active.request.id);
   active.admissionProbe.reset();
-  const uint32_t resumeBoundary = lookup.resumeBoundary();
+  const uint32_t resumeBoundary = sgfResumeBoundary ? sgfResumeBoundary : lookup.resumeBoundary();
   // The blocks a resume restores past those the request published are blocks
   // another request computed, which its replay reads; the chain a start
   // restores is its cached prefix instead. Either way the restored chain is
@@ -1213,12 +1216,16 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   scheduler_.resourcesReady(active.request.id, resumeBoundary);
   cache_.recordLookup(lookup);
   // A state no RAM holds is the SSD cache's copy (Cache::recordLookup).
-  const StateSource source = !lookup.state ? StateSource::None
+  const StateSource source = sgfResumeBoundary ? StateSource::Memory
+                             : !lookup.state   ? StateSource::None
                              : lookup.state->state()->residentBytes() ? StateSource::Memory
-                                                                       : StateSource::Disk;
-  const auto [reuseEnd, reuseEndTokens] = endOfReuse(lookup, std::exchange(active.failedRestoreTokens, 0));
+                                                                      : StateSource::Disk;
+  const uint32_t kvBoundary = sgfResumeBoundary ? sgfResumeBoundary : lookup.kvBoundary;
+  const auto [reuseEnd, reuseEndTokens] =
+      sgfResumeBoundary ? std::pair<ReuseEnd, uint32_t>{ReuseEnd::PrefixEnd, sgfResumeBoundary}
+                        : endOfReuse(lookup, std::exchange(active.failedRestoreTokens, 0));
   events_.started(active.request.id,
-                  {resumeBoundary, lookup.kvBoundary, source, lookup.lostState, reuseEnd, reuseEndTokens},
+                  {resumeBoundary, kvBoundary, source, lookup.lostState, reuseEnd, reuseEndTokens},
                   *active.lane);
   if (active.request.returnProgress) {
     active.reportedPromptTokens = resumeBoundary;

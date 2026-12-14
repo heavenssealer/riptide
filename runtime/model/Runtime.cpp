@@ -614,8 +614,19 @@ struct Runtime::Impl {
   ops::AneMixer *aneMixer = nullptr;
   bool aneMixerActive = false;
   // Opt-in GPU Semantic Gravity Fields (SPLASH_SGF_KV=1; default off).
+  struct SgfContinuation final {
+    bool valid = false;
+    std::vector<uint32_t> tokens;
+    QwenLogicalLengths lengths{};
+    MetalBuffer stateBase;
+    MetalBuffer contextWindow;
+    std::vector<MetalBuffer> draftKeys;
+    std::vector<MetalBuffer> draftValues;
+  };
   ops::SgfConfig sgfConfig = ops::SgfConfig::fromEnvironment();
   std::array<std::unique_ptr<SgfSession>, kLaneCount> sgfSessions{};
+  std::array<SgfContinuation, kLaneCount> sgfContinuations{};
+  MetalBuffer sgfFoldPathBuf;
   std::array<uint64_t, kLaneCount> sgfChunkBasePos{};
   MetalBuffer sgfRehydrateZeroBase;
   MetalBuffer sgfRehydrateOutBase;
@@ -628,6 +639,129 @@ struct Runtime::Impl {
     auto &slot = sgfSessions.at(stateLane);
     if (!slot) slot = std::make_unique<SgfSession>(backend, kvPages.layout(), sgfConfig);
     return *slot;
+  }
+  [[nodiscard]] std::pair<uint32_t, uint32_t> findSgfContinuation(std::span<const uint32_t> prompt) const {
+    if (!sgfActive() || prompt.size() < 2) return {kLaneCount, 0u};
+    uint32_t bestLane = kLaneCount;
+    uint32_t bestLen = 0u;
+    for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
+      if (states.metadata(lane).assigned()) continue;
+      const SgfContinuation &cont = sgfContinuations[lane];
+      const auto &sess = sgfSessions[lane];
+      if (!cont.valid || !sess) continue;
+      const size_t n = cont.tokens.size();
+      if (n == 0 || n >= prompt.size() || n != sess->trueTokens() || n != cont.lengths.targetTokens) continue;
+      if (n <= bestLen) continue;
+      if (std::equal(cont.tokens.begin(), cont.tokens.end(), prompt.begin())) {
+        bestLane = lane;
+        bestLen = static_cast<uint32_t>(n);
+      }
+    }
+    return {bestLane, bestLen};
+  }
+  void saveSgfContinuation(Request &entry) {
+    if (!sgfActive() || !entry.resident || entry.resultInvalid || !entry.images.empty()) return;
+    const uint32_t lane = entry.stateLane;
+    if (!sgfSessions[lane]) return;
+    const QwenLaneMetadata &metadata = states.metadata(lane);
+    const uint64_t committed = metadata.lengths.targetTokens;
+    SgfSession &session = *sgfSessions[lane];
+    if (committed == 0 || committed != session.trueTokens() || committed > entry.tokens.size()) {
+      sgfContinuations[lane].valid = false;
+      return;
+    }
+    SgfContinuation &cont = sgfContinuations[lane];
+    const MetalBuffer &srcState = states.current(lane).stateBase;
+    if (srcState && srcState.sizeBytes() > 0) {
+      if (!cont.stateBase || cont.stateBase.sizeBytes() != srcState.sizeBytes()) {
+        cont.stateBase = backend.allocateBuffer(srcState.sizeBytes(), BufferStorage::Shared, "sgf_cont_state");
+      }
+      // Copy GDN + already-committed PLE auxiliary state.
+      std::memcpy(cont.stateBase.contents(), srcState.contents(), srcState.sizeBytes());
+      // If the request ended after decode steps, fold the last step's accepted rows from the GDN tape.
+      if (metadata.pendingPath != 0 && geometry.target.stateLayout.layers > 0) {
+        if (!sgfFoldPathBuf) {
+          sgfFoldPathBuf = backend.allocateBuffer(sizeof(uint32_t), BufferStorage::Shared, "sgf_fold_path");
+        }
+        *static_cast<uint32_t *>(sgfFoldPathBuf.contents()) = metadata.pendingPath;
+        CommandGraph foldGraph;
+        ops::GDN::addFold(foldGraph,
+                          {srcState, decodeArena->all(DecodeTensor::GdnTape),
+                           decodeArena->gdnTapeSlot(lane, metadata.activeParity), sgfFoldPathBuf, cont.stateBase},
+                          geometry.target.gdnShape(), geometry.target.stateLayout.layers,
+                          static_cast<uint32_t>(std::popcount(metadata.pendingPath)),
+                          geometry.target.stateLayout.strides(), geometry.target.stateLayout.recurrentLayerBytes(),
+                          /*codesFolded=*/false);
+        static_cast<void>(backend.submitCommandAsync(foldGraph.command()).wait());
+      }
+    }
+    const MetalBuffer &srcWin = states.window(lane);
+    if (srcWin && srcWin.sizeBytes() > 0) {
+      if (!cont.contextWindow || cont.contextWindow.sizeBytes() != srcWin.sizeBytes()) {
+        cont.contextWindow = backend.allocateBuffer(srcWin.sizeBytes(), BufferStorage::Shared, "sgf_cont_window");
+      }
+      std::memcpy(cont.contextWindow.contents(), srcWin.contents(), srcWin.sizeBytes());
+    }
+    const auto &srcDraft = states.draft(lane);
+    if (cont.draftKeys.size() != srcDraft.size()) {
+      cont.draftKeys.resize(srcDraft.size());
+      cont.draftValues.resize(srcDraft.size());
+    }
+    for (size_t l = 0; l < srcDraft.size(); ++l) {
+      if (srcDraft[l].keys && srcDraft[l].keys.sizeBytes() > 0) {
+        if (!cont.draftKeys[l] || cont.draftKeys[l].sizeBytes() != srcDraft[l].keys.sizeBytes()) {
+          cont.draftKeys[l] =
+              backend.allocateBuffer(srcDraft[l].keys.sizeBytes(), BufferStorage::Shared, "sgf_cont_draft_k");
+        }
+        std::memcpy(cont.draftKeys[l].contents(), srcDraft[l].keys.contents(), srcDraft[l].keys.sizeBytes());
+      }
+      if (srcDraft[l].values && srcDraft[l].values.sizeBytes() > 0) {
+        if (!cont.draftValues[l] || cont.draftValues[l].sizeBytes() != srcDraft[l].values.sizeBytes()) {
+          cont.draftValues[l] =
+              backend.allocateBuffer(srcDraft[l].values.sizeBytes(), BufferStorage::Shared, "sgf_cont_draft_v");
+        }
+        std::memcpy(cont.draftValues[l].contents(), srcDraft[l].values.contents(), srcDraft[l].values.sizeBytes());
+      }
+    }
+    cont.tokens.assign(entry.tokens.begin(), entry.tokens.begin() + static_cast<std::ptrdiff_t>(committed));
+    cont.lengths = metadata.lengths;
+    cont.valid = true;
+  }
+  bool restoreSgfContinuation(uint32_t lane, const ModelRequest &request) {
+    if (!sgfActive() || request.restoredTokens == 0 || !request.images.empty()) return false;
+    SgfContinuation &cont = sgfContinuations[lane];
+    auto &sess = sgfSessions[lane];
+    if (!cont.valid || !sess) return false;
+    const size_t n = cont.tokens.size();
+    if (n != request.restoredTokens || n >= request.prompt.size() || n != sess->trueTokens() ||
+        n != cont.lengths.targetTokens) {
+      return false;
+    }
+    if (!std::equal(cont.tokens.begin(), cont.tokens.end(), request.prompt.begin())) return false;
+    const MetalBuffer &dstState = states.current(lane).stateBase;
+    if (dstState && dstState.sizeBytes() > 0) {
+      if (!cont.stateBase || cont.stateBase.sizeBytes() != dstState.sizeBytes()) return false;
+      std::memcpy(dstState.contents(), cont.stateBase.contents(), dstState.sizeBytes());
+    }
+    const MetalBuffer &dstWin = states.window(lane);
+    if (dstWin && dstWin.sizeBytes() > 0) {
+      if (!cont.contextWindow || cont.contextWindow.sizeBytes() != dstWin.sizeBytes()) return false;
+      std::memcpy(dstWin.contents(), cont.contextWindow.contents(), dstWin.sizeBytes());
+    }
+    const auto &dstDraft = states.draft(lane);
+    if (cont.draftKeys.size() != dstDraft.size()) return false;
+    for (size_t l = 0; l < dstDraft.size(); ++l) {
+      if (dstDraft[l].keys && dstDraft[l].keys.sizeBytes() > 0) {
+        std::memcpy(dstDraft[l].keys.contents(), cont.draftKeys[l].contents(), dstDraft[l].keys.sizeBytes());
+      }
+      if (dstDraft[l].values && dstDraft[l].values.sizeBytes() > 0) {
+        std::memcpy(dstDraft[l].values.contents(), cont.draftValues[l].contents(), dstDraft[l].values.sizeBytes());
+      }
+    }
+    states.updateLengths(lane, cont.lengths);
+    // Mark continuation consumed while this lane is actively mutating SgfSession.
+    cont.valid = false;
+    return true;
   }
   void ensureSgfRehydrateCells() {
     if (sgfRehydrateZeroBase) return;
@@ -3890,6 +4024,14 @@ void Runtime::beginColdRequest(const ModelRequest &request,
 
 StateAdmission Runtime::begin(const ModelRequest &request) {
   Impl::VisionRollback rollback{*impl_, impl_->vision};
+  if (impl_->sgfActive() && request.restoredTokens > 0) {
+    const auto [matchLane, matchLen] = impl_->findSgfContinuation(request.prompt);
+    if (matchLane < impl_->geometry.target.lanes && matchLen == request.restoredTokens) {
+      StateAdmission admission = beginAt(request, matchLane);
+      rollback.committed = admission.granted();
+      return admission;
+    }
+  }
   StateAdmission admission = admitIdleLane(
       impl_->states, impl_->geometry.target.lanes, [&](uint32_t lane) { return beginAt(request, lane); });
   rollback.committed = admission.granted();
@@ -3972,7 +4114,12 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.resident = true;
   entry.images = std::move(images);
   entry.restoredTokens = request.restoredTokens;
-  if (impl_->sgfActive()) impl_->sgfSession(stateLane).reset();
+  if (impl_->sgfActive()) {
+    if (!impl_->restoreSgfContinuation(stateLane, request)) {
+      impl_->sgfContinuations[stateLane].valid = false;
+      impl_->sgfSession(stateLane).reset();
+    }
+  }
   impl_->bindPenalties(entry, request.prompt);
   auto [_, inserted] = impl_->requests.emplace(request.id, std::move(entry));
   if (!inserted) {
@@ -4127,8 +4274,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
           items[lane].logicalPosition + items[lane].tokenCount == entry.promptTokens) {
         const size_t qLen = std::min<size_t>(128, entry.tokens.size());
         const std::span<const uint32_t> query(entry.tokens.data() + entry.tokens.size() - qLen, qLen);
-        const auto recalled = session.orbital().select(query, session.trueTokens() + items[lane].tokenCount,
-                                                       session.config().windowTokens, session.config().recalledBudget);
+        const auto recalled =
+            session.orbital().select(query, session.trueTokens() + items[lane].tokenCount,
+                                     session.config().windowTokens, session.config().recalledBudget,
+                                     session.config().anchorTokens);
         impl_->rehydrateOrbitalRecords(session, recalled);
       }
     }
@@ -4777,6 +4926,8 @@ void Runtime::end(uint64_t requestId) {
   auto found = impl_->requests.find(requestId);
   if (found == impl_->requests.end())
     return;
+  if (impl_->sgfActive())
+    impl_->saveSgfContinuation(found->second);
   impl_->releaseImages(found->second);
   if (found->second.resident)
     impl_->releaseLane(found->second);
@@ -5337,6 +5488,10 @@ void Runtime::setAneMixer(ops::AneMixer *mixer) {
   impl_->limits = splash::model::commandLimits(
       impl_->geometry, impl_->aneFfn ? impl_->aneFfn->minimumRows() : (mixer ? ops::AneMixer::kMinimumRows : 0),
       mixer != nullptr && !impl_->aneFfn);
+}
+
+uint32_t Runtime::sgfContinuationPrefix(std::span<const uint32_t> prompt) const {
+  return impl_->findSgfContinuation(prompt).second;
 }
 
 void Runtime::withPrefillFfn(const PrefillFfnUse &use) {

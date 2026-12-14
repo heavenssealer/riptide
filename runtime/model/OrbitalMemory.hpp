@@ -58,7 +58,8 @@ public:
   // Returned records are ordered chronologically by truePosition and include their original prefix tokens.
   [[nodiscard]] std::vector<OrbitalRecallRecord> select(std::span<const uint32_t> queryTokens,
                                                         uint64_t currentTrueLength, uint32_t windowTokens,
-                                                        uint32_t maxRecallTokens) const;
+                                                        uint32_t maxRecallTokens,
+                                                        uint32_t anchorTokens = 0) const;
 
   [[nodiscard]] OrbitalStats stats() const noexcept;
 

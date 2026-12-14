@@ -194,7 +194,8 @@ void OrbitalMemory::ingest(std::span<const uint32_t> tokens, uint64_t truePosBeg
 
 std::vector<OrbitalRecallRecord> OrbitalMemory::select(std::span<const uint32_t> queryTokens,
                                                        uint64_t currentTrueLength, uint32_t windowTokens,
-                                                       uint32_t maxRecallTokens) const {
+                                                       uint32_t maxRecallTokens,
+                                                       uint32_t anchorTokens) const {
   std::vector<OrbitalRecallRecord> result;
   if (queryTokens.empty() || records_.empty() || maxRecallTokens == 0) return result;
 
@@ -216,7 +217,8 @@ std::vector<OrbitalRecallRecord> OrbitalMemory::select(std::span<const uint32_t>
     const float qWeight = 1.0F + 0.25F * std::log(static_cast<float>(tf));
     for (uint32_t recId : it->second) {
       const RecordMeta &meta = records_[recId];
-      // Skip records still inside the exact recent window.
+      // Skip records already verbatim in the leading anchor or exact recent window.
+      if (meta.truePosition + meta.recordLen <= anchorTokens) continue;
       if (meta.truePosition + meta.recordLen > windowStart) continue;
       scores[recId] += idf * qWeight * (0.8F + 0.2F * std::min(meta.salience, 3.0F));
     }
@@ -235,7 +237,7 @@ std::vector<OrbitalRecallRecord> OrbitalMemory::select(std::span<const uint32_t>
     const uint32_t prev = records_[recId].linkedPrev;
     if (prev != UINT32_MAX && prev < records_.size()) {
       const RecordMeta &pm = records_[prev];
-      if (pm.truePosition + pm.recordLen <= windowStart) {
+      if (pm.truePosition + pm.recordLen > anchorTokens && pm.truePosition + pm.recordLen <= windowStart) {
         scores[prev] += 0.55F * baseScore;
       }
     }
@@ -248,13 +250,15 @@ std::vector<OrbitalRecallRecord> OrbitalMemory::select(std::span<const uint32_t>
     return records_[a.first].truePosition > records_[b.first].truePosition;
   });
 
-  // Pack selected records up to maxRecallTokens, appending a short continuation suffix
-  // from the immediately following contiguous record so facts/keys spanning a 48-token
-  // record boundary are never truncated.
+  // Pack selected records up to maxRecallTokens, skipping low-scoring noise (< 25% of top score)
+  // and appending a short continuation suffix from the immediately following contiguous record
+  // so facts/keys spanning a 48-token record boundary are never truncated.
   constexpr uint32_t kBoundarySuffixTokens = 16;
+  const float minKeepScore = ranked.empty() ? 0.0F : 0.25F * ranked.front().second;
   uint32_t budgetLeft = maxRecallTokens;
   std::unordered_set<uint32_t> selectedIds;
   for (const auto &[recId, score] : ranked) {
+    if (score < minKeepScore) break;
     const RecordMeta &meta = records_[recId];
     if (meta.recordLen > budgetLeft) continue;
     OrbitalRecallRecord out;

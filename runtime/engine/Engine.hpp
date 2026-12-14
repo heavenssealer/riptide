@@ -843,7 +843,8 @@ private:
   // The first boundary up to `end` that ends a request's wait for the
   // producer's prefix (awaitedSharedBoundary), else `end`.
   [[nodiscard]] uint32_t awaitedBoundary(const Request &producer, uint32_t end) const;
-  void completeAdmission(Request &request, CacheLookup &lookup, DraftContextPlan draft);
+  void completeAdmission(Request &request, CacheLookup &lookup, DraftContextPlan draft,
+                         uint32_t sgfResumeBoundary = 0);
   [[nodiscard]] bool pollRestores();
   // The RAM copy of the state the request's restore read from disk, which
   // only saves the state's next read: an Optional claim of the request that
