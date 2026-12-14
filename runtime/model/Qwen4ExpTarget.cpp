@@ -1,6 +1,7 @@
 #include "model/Qwen4ExpTarget.hpp"
 
 #include "metal/abi/BlockIndexer.h"
+#include "metal/abi/StateCodec.h"
 #include "model/Qwen4Exp.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
@@ -24,6 +25,16 @@ namespace {
 ops::HyperShape hyperShape(const QwenTargetGeometry &g) { return {g.hiddenSize, g.hyperConnections, g.hyperRank}; }
 ops::NgramShape ngramShape(const QwenTargetGeometry &g) {
   return {g.hiddenSize, g.hyperConnections, g.pleConvolutionTaps, g.pleNgram};
+}
+
+void addPrismCopy(metal::CommandGraph &graph, const metal::MetalBuffer &src, const metal::MetalBuffer &dst,
+                  uint64_t rawBytes) {
+  const uint64_t copyBytes = std::min((rawBytes + 15ULL) & ~15ULL, std::min(src.sizeBytes(), dst.sizeBytes())) & ~15ULL;
+  if (copyBytes == 0) return;
+  const uint32_t threads = static_cast<uint32_t>(copyBytes / 16ULL);
+  constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
+  const StateCodecParams p{0, 0, 0, threads, 0};
+  graph.add("state_copy", {src, dst}, p, {(threads + kThreads - 1u) / kThreads, 1u, 1u}, {kThreads, 1u, 1u});
 }
 
 // The QSA indexer's fp32 query and key projections of `rows` rows, one float
@@ -271,6 +282,16 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       layer.mixer);
   addMix(step, layer.ffnHyper, b.normalized, true);
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
+  if (step.decode && step.decode->prismCapture) {
+    const PrismCaptureBuffers &pc = *step.decode->prismCapture;
+    if (pc.layerKinds) {
+      pc.layerKinds[index] = std::holds_alternative<QwenAttentionWeights>(layer.mixer) ? 1u : 0u;
+    }
+    const uint64_t rawBytes = uint64_t{step.rows} * pc.routesPerToken * sizeof(uint32_t);
+    const uint64_t off = uint64_t{index} * pc.layerStrideBytes;
+    addPrismCopy(step.graph, step.ffn.scratch.selectedExperts, pc.experts.view(off, pc.layerStrideBytes), rawBytes);
+    addPrismCopy(step.graph, step.ffn.scratch.routingWeights, pc.weights.view(off, pc.layerStrideBytes), rawBytes);
+  }
 }
 
 std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefillLayersAneMixer(std::span<PrefillStep> steps,
@@ -495,6 +516,10 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
     const ops::Projection *head = step.rows <= ops::kMaximumDecodeTileRows ? &vocabularyProjection() : nullptr;
     addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
             addMix(step, weights_.finalHyper, d->finalHidden, combines, head));
+    if (d->prismCapture) {
+      const uint64_t hiddenBytes = uint64_t{step.rows} * geometry_.hiddenSize * sizeof(uint16_t);
+      addPrismCopy(step.graph, d->finalHidden, d->prismCapture->hidden, hiddenBytes);
+    }
     return d->finalHidden;
   }
   addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);

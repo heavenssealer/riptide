@@ -177,6 +177,25 @@ public:
   // share its rows: an entry for each image whose rows something holds, and
   // for each whose rows went since the last start with images.
   [[nodiscard]] static size_t imageEntries(const Runtime &runtime);
+
+  // Opt-in per-layer MoE routing + residual activation capture for Prism
+  // telemetry (0% overhead when disabled; never linked into production splash).
+  struct PrismStepTrace final {
+    uint32_t layers = 0;
+    uint32_t numExperts = 0;
+    uint32_t expertsPerToken = 0;
+    uint32_t routesPerToken = 0;
+    uint32_t verifyRows = 0;
+    uint32_t retainedMask = 0;
+    uint32_t hiddenSize = 0;
+    std::vector<uint8_t> layerKinds;        // [layers]: 0=GDN, 1=QSA
+    std::vector<uint32_t> verifyTokens;     // [verifyRows]: input token IDs verified
+    std::vector<uint32_t> expertIds;        // [layers * verifyRows * routesPerToken]
+    std::vector<float> expertWeights;       // [layers * verifyRows * routesPerToken]
+    std::vector<float> residualBins;        // [verifyRows * 64]: signed 64-bin pooled finalHidden
+  };
+  static void enablePrismCapture(Runtime &runtime, bool enabled);
+  [[nodiscard]] static PrismStepTrace lastPrismStep(const Runtime &runtime, uint32_t lane);
 };
 
 } // namespace splash::model

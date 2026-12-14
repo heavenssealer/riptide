@@ -354,6 +354,16 @@ struct QwenTargetPrefillBuffers final {
 // rows), the final norm's rows and the logits of every row of the step. A
 // lane's auxiliary state before the step and its pages' block index are its
 // sequence's (QwenTargetPrefillSequence::auxiliaryIn, indexTable).
+// Opt-in GPU telemetry capture buffers for Prism (nullptr when detached -> 0% overhead).
+struct PrismCaptureBuffers final {
+  metal::MetalBuffer experts;
+  metal::MetalBuffer weights;
+  metal::MetalBuffer hidden;
+  uint32_t layerStrideBytes = 0;
+  uint32_t routesPerToken = 0;
+  uint8_t *layerKinds = nullptr;
+};
+
 struct QwenTargetDecodeBuffers final {
   ops::StepRows step{};
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> currentGdnStates;
@@ -364,6 +374,7 @@ struct QwenTargetDecodeBuffers final {
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
   metal::MetalBuffer logits;
+  const PrismCaptureBuffers *prismCapture = nullptr;
 };
 
 // A chunk of a prefill command: `rows` rows of its lanes' sequences, packed

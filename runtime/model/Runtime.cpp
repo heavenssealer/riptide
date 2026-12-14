@@ -1001,6 +1001,11 @@ struct Runtime::Impl {
   // batch lane of the last command that made them.
   bool capturingTargetLogits = false;
   std::vector<std::vector<float>> capturedTargetLogits;
+  // Opt-in Prism GPU telemetry buffers (allocated only when enabled).
+  bool prismCaptureEnabled = false;
+  PrismCaptureBuffers prismBuffers{};
+  std::vector<uint8_t> prismLayerKinds;
+  uint32_t prismLastStepRows = 0;
   // The choices of the cycles the budget sized (RuntimeInstrumentation::
   // takeStepChoices).
   std::vector<RuntimeInstrumentation::StepChoice> stepChoices;
@@ -3264,6 +3269,12 @@ struct Runtime::Impl {
     decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
     decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
     decode.logits = decodeArena->all(DecodeTensor::Logits);
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (prismCaptureEnabled) {
+      prismLastStepRows = step.rows;
+      decode.prismCapture = &prismBuffers;
+    }
+#endif
     std::array<QwenTargetPrefillSequence, kLaneCount> sequences{};
     for (uint32_t lane = 0; lane < kLaneCount; ++lane) {
       Request &entry = laneEntry(entries, lane);
@@ -5765,6 +5776,83 @@ std::vector<uint8_t> RuntimeInstrumentation::pendingGdnRows(const Runtime &runti
 
 size_t RuntimeInstrumentation::imageEntries(const Runtime &runtime) {
   return runtime.impl_->imageRows.size();
+}
+
+void RuntimeInstrumentation::enablePrismCapture(Runtime &runtime, bool enabled) {
+  Runtime::Impl &impl = *runtime.impl_;
+  impl.prismCaptureEnabled = enabled;
+  if (!enabled) return;
+  const QwenTargetGeometry &tg = impl.geometry.target;
+  const ops::MoeShape moe = tg.moeShape();
+  const uint32_t maxRows = tg.stepRows();
+  const uint32_t routes = moe.routesPerToken();
+  const uint32_t strideBytes = ((maxRows * routes * static_cast<uint32_t>(sizeof(uint32_t))) + 63u) & ~63u;
+  const uint64_t tableBytes = uint64_t{tg.layers} * strideBytes;
+  const uint64_t hiddenBytes = uint64_t{maxRows} * tg.hiddenSize * sizeof(uint16_t);
+  impl.prismLayerKinds.assign(tg.layers, 0u);
+  impl.prismBuffers.experts = impl.backend.allocateBuffer(tableBytes, BufferStorage::Shared, "prism_experts");
+  impl.prismBuffers.weights = impl.backend.allocateBuffer(tableBytes, BufferStorage::Shared, "prism_weights");
+  impl.prismBuffers.hidden = impl.backend.allocateBuffer(hiddenBytes, BufferStorage::Shared, "prism_hidden");
+  impl.prismBuffers.layerStrideBytes = strideBytes;
+  impl.prismBuffers.routesPerToken = routes;
+  impl.prismBuffers.layerKinds = impl.prismLayerKinds.data();
+}
+
+RuntimeInstrumentation::PrismStepTrace RuntimeInstrumentation::lastPrismStep(const Runtime &runtime, uint32_t lane) {
+  const Runtime::Impl &impl = *runtime.impl_;
+  PrismStepTrace out;
+  if (!impl.prismCaptureEnabled || !impl.prismBuffers.experts || !impl.prismBuffers.weights || !impl.prismBuffers.hidden) {
+    return out;
+  }
+  const QwenTargetGeometry &tg = impl.geometry.target;
+  const ops::MoeShape moe = tg.moeShape();
+  const uint32_t verifyRows = lastVerifyRows(runtime, lane);
+  const uint32_t retainedMask = lastRetainedRows(runtime, lane);
+  const uint32_t routes = moe.routesPerToken();
+  out.layers = tg.layers;
+  out.numExperts = moe.experts;
+  out.expertsPerToken = moe.expertsPerToken;
+  out.routesPerToken = routes;
+  out.verifyRows = verifyRows;
+  out.retainedMask = retainedMask;
+  out.hiddenSize = tg.hiddenSize;
+  out.layerKinds = impl.prismLayerKinds;
+
+  const auto *inToks = contents<const uint32_t>(impl.decodeArena->all(DecodeTensor::InputTokens), "prism input tokens");
+  out.verifyTokens.assign(inToks, inToks + verifyRows);
+
+  out.expertIds.resize(size_t{tg.layers} * verifyRows * routes);
+  out.expertWeights.resize(size_t{tg.layers} * verifyRows * routes);
+  const auto *expBase = static_cast<const uint8_t *>(impl.prismBuffers.experts.contents());
+  const auto *wtBase = static_cast<const uint8_t *>(impl.prismBuffers.weights.contents());
+  for (uint32_t l = 0; l < tg.layers; ++l) {
+    const auto *srcIds = reinterpret_cast<const uint32_t *>(expBase + uint64_t{l} * impl.prismBuffers.layerStrideBytes);
+    const auto *srcWts = reinterpret_cast<const float *>(wtBase + uint64_t{l} * impl.prismBuffers.layerStrideBytes);
+    const size_t dstOff = size_t{l} * verifyRows * routes;
+    std::memcpy(out.expertIds.data() + dstOff, srcIds, size_t{verifyRows} * routes * sizeof(uint32_t));
+    std::memcpy(out.expertWeights.data() + dstOff, srcWts, size_t{verifyRows} * routes * sizeof(float));
+  }
+
+  constexpr uint32_t kBins = 64;
+  out.residualBins.resize(size_t{verifyRows} * kBins, 0.0F);
+  const auto *hid = static_cast<const uint16_t *>(impl.prismBuffers.hidden.contents());
+  const uint32_t binWidth = std::max(1u, tg.hiddenSize / kBins);
+  for (uint32_t r = 0; r < verifyRows; ++r) {
+    const uint16_t *rowPtr = hid + size_t{r} * tg.hiddenSize;
+    for (uint32_t b = 0; b < kBins; ++b) {
+      float sum = 0.0F;
+      const uint32_t start = b * binWidth;
+      const uint32_t end = std::min(tg.hiddenSize, start + binWidth);
+      for (uint32_t c = start; c < end; ++c) {
+        const uint32_t bits = static_cast<uint32_t>(rowPtr[c]) << 16u;
+        float v = 0.0F;
+        std::memcpy(&v, &bits, sizeof(float));
+        sum += v;
+      }
+      out.residualBins[size_t{r} * kBins + b] = sum / static_cast<float>(std::max(1u, end - start));
+    }
+  }
+  return out;
 }
 #endif
 
