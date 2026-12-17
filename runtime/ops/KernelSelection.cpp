@@ -625,11 +625,12 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     return !option || std::string_view(option) != "0";
   }();
   config.directQ4K = kitaniDirect && calibration.moe.m1RoutedGateUp && calibration.cores == 32 &&
-                     step == StepKind::Decode && rows <= SPLASH_TARGET_VERIFY_ROWS &&
+                     ((step == StepKind::Decode && rows <= kMaximumDecodeTileRows) ||
+                      (step == StepKind::Prefill && rows <= 128)) &&
                      shape.hiddenSize == 2048 && shape.expertIntermediateSize == 512 && shape.experts == 256;
   config.expertTile = !calibration.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
-                      : routes <= smallTileRoutes * shape.experts ? MoeExpertTile::M8
+                      : (config.directQ4K || routes <= smallTileRoutes * shape.experts) ? MoeExpertTile::M8
                       : step == StepKind::Prefill && !config.int8Passes &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64

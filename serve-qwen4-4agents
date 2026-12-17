@@ -1,0 +1,27 @@
+#!/bin/sh
+# Optimized 4-agent launcher for Qwen4-35B-A3B-Uncensored-Q4_K_M on Apple M1 Max (64 GB).
+# Combines:
+#   - 4-lane batched decode (--max-concurrent-requests 4) with extended directQ4K fast MoE kernels
+#   - int8 KV + int8 cached states (~12 KB/tok -> 4x128K uses only ~34 GB wired)
+#   - fp32 GDN recurrent state (faster prefill & higher DFlash2 acceptance than bf16 state)
+#   - 2G PLE RAM cache (eliminates cold SSD stalls without triggering macOS memory compression)
+#   - persistent 16G disk prefix cache (keeps warm Turn-2 TTFT sub-second)
+# Set SPLASH_SGF_KV=1 for bounded-KV long-context mode (64K-1M+ flat memory/attention).
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+trial="/Users/godwill/models/qwen4-comparison/splash-trial"
+release="$trial/release/splash-1.7.7-m1.1-arm64-macos26"
+model="$trial/data/models/.resolved/f2920bb969c2da492d7a175fe0f05141972234f83f73d58519bd70548c8942c4"
+[ -d "$model" ] || { echo "Prepared Qwen4-35B-A3B-Uncensored model missing at $model" >&2; exit 1; }
+export SPLASH_DATA_DIR="$trial/data" PYTHONPATH="$root" HF_HUB_OFFLINE=1
+exec "$release/python/bin/python3" -s -P -u -m server.server "$model" \
+    --binary "$root/build/splash" \
+    --model "${SPLASH_MODEL_NAME:-local/qwen4-uncensored}" \
+    --host 127.0.0.1 --port "${SPLASH_PORT:-18188}" \
+    --max-concurrent-requests "${SPLASH_LANES:-4}" \
+    --max-context "${SPLASH_MAX_CONTEXT:-262144}" \
+    --kv-format int8 --cached-states int8 \
+    --state-format fp32 --ple-memory "${SPLASH_PLE_MEMORY:-2G}" \
+    --weights original --verify-rows auto \
+    --persistent-cache --max-cache-disk 16G \
+    --idle-release 30m --default-reasoning-effort none "$@"
