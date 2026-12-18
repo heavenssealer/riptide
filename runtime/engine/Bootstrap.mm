@@ -416,6 +416,14 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   if (!engineConfig.contendedPrefillRows)
     engineConfig.contendedPrefillRows =
         defaultContendedFloorRows(resources->backend().capabilities().appleGpuFamily);
+  if (!engineConfig.prefillAnchorTokens) {
+    if (const char *env = std::getenv("SPLASH_ANCHOR_CHECKPOINT_TOKENS"); env && *env) {
+      const uint32_t parsed = static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+      engineConfig.prefillAnchorTokens = (parsed / kv::kPageTokens) * kv::kPageTokens;
+    } else {
+      engineConfig.prefillAnchorTokens = EngineConfig::kDefaultPrefillAnchorTokens;
+    }
+  }
 
   RuntimeBootstrapReport base = reportForPlan(resources->memoryPlan());
   const uint32_t planContext =

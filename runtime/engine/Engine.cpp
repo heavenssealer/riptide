@@ -1322,6 +1322,13 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
            stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens)) {
     addStateBoundary(active, stateBoundary, checkpoint, true, true);
   }
+  // Retain periodic non-disposable anchor states (e.g. every 16K tokens) as
+  // ordinary LRU-reclaimable / SSD-persistable states so mid-context edits
+  // resume near the edit boundary instead of re-prefilling from the prompt head.
+  for (const uint32_t anchor : plannedCheckpoints(
+           stateBoundary, latestReplayBoundary, config_.prefillAnchorTokens)) {
+    addStateBoundary(active, stateBoundary, anchor, false, true);
+  }
   if (junctionBoundary >= stateBoundary + kMinimumJunctionGain)
     addStateBoundary(active, stateBoundary, junctionBoundary, false, true);
   // The head's end, so that the next conversation sharing the head resumes there on first use. An ordinary state,

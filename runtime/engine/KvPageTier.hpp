@@ -16,6 +16,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -83,11 +84,12 @@ public:
     std::array<Presence, kv::kComponents> presences{};
   };
   // Writes in flight at once, by default, and restores at most; the readers
-  // whole restores take at once (four threads read 460 KiB pieces at
-  // 8.1 GB/s, model::SsdReaders).
+  // whole restores take at once (16 threads saturate Apple Silicon NVMe QD and
+  // reuse batch-scoped aligned read buffers without per-page mmap churn; 32768
+  // restores cover up to 1M tokens in a single SsdReaders batch).
   static constexpr uint32_t kWrites = 64;
-  static constexpr uint32_t kRestores = 4096;
-  static constexpr unsigned kWholeRestoreReaders = 8;
+  static constexpr uint32_t kRestores = 32768;
+  static constexpr unsigned kWholeRestoreReaders = 16;
 
   // `files` holds a file for each of the layout's components
   // (kv::Layout::components), base first.
@@ -178,8 +180,29 @@ private:
   // and the copy's presence of each is `presence`.
   void requireParts(const DiskSlot &copy, kv::Components parts, KvDiskSlot::Presence presence) const;
   [[nodiscard]] model::SlotFile &file(kv::Component part) const { return *files_[static_cast<size_t>(part)]; }
+  // Batch-scoped reusable read buffers for whole-page restores: eliminates
+  // per-page mmap/munmap and kernel zero-fill faults across large cold SSD
+  // restores while freeing 100% of temporary memory as soon as the batch ends.
+  struct ReadBufferPool final {
+    std::mutex mutex;
+    std::vector<std::unique_ptr<model::KvReadBuffer>> free;
+    [[nodiscard]] std::unique_ptr<model::KvReadBuffer> acquire() {
+      std::lock_guard lock(mutex);
+      if (!free.empty()) {
+        std::unique_ptr<model::KvReadBuffer> buf = std::move(free.back());
+        free.pop_back();
+        return buf;
+      }
+      return std::make_unique<model::KvReadBuffer>();
+    }
+    void release(std::unique_ptr<model::KvReadBuffer> buf) {
+      if (!buf) return;
+      std::lock_guard lock(mutex);
+      free.push_back(std::move(buf));
+    }
+  };
   // A reader's task: reads one restore's parts and scatters them.
-  void read(const Restore &restore) const;
+  void read(const Restore &restore, ReadBufferPool *pool) const;
   [[nodiscard]] uint32_t share(WriteClass write) const noexcept;
 
   Pages &pages_;
@@ -419,11 +442,12 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
     RestoreBatch batch{std::make_shared<std::vector<Restore>>(), nullptr, std::vector<bool>(count), count};
     batch.restores->reserve(count);
     std::move(first, queued_.end(), std::back_inserter(*batch.restores));
+    auto pool = index ? nullptr : std::make_shared<ReadBufferPool>();
     try {
       // A failed read throws, and the readers try it once more. The batch
       // wakes the engine once every restore in it has ended.
       batch.batch = readers_->start(
-          count, [this, restores = batch.restores](size_t task) { read((*restores)[task]); },
+          count, [this, restores = batch.restores, pool](size_t task) { read((*restores)[task], pool.get()); },
           index ? readers_->readers() : std::min(kWholeRestoreReaders, readers_->readers()),
           [restores = batch.restores](const model::SsdReaders::Batch &) {
             if (const std::function<void()> &completion = restores->front().completion)
@@ -438,7 +462,7 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
   }
 }
 
-template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore) const {
+template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore, ReadBufferPool *pool) const {
   // The extents of the pages a restore fills stay while it is in flight,
   // and their memory is found beside the engine thread's changes to other
   // extents. A window part's read also finds the spans of its block's base
@@ -446,10 +470,21 @@ template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore)
   // pages find them under the lock their extents' changes take
   // (kv::PageStorage::blockSpans), and the read fails if it went.
   // An index, a few KiB that a restored spilled chain reads by the
-  // thousand, goes through the reader's own buffer; a whole part brings its
-  // own, so that no reader keeps a slot's worth of memory.
+  // thousand, goes through the reader's own buffer; a whole part borrows a
+  // batch-scoped aligned buffer (freed when the restore batch finishes) so
+  // large restores avoid per-page mmap/munmap churn without retaining idle RAM.
   const bool index = restore.form == kv::PageForm::Index;
-  model::KvReadBuffer buffer;
+  struct BufferGuard final {
+    ReadBufferPool *pool = nullptr;
+    std::unique_ptr<model::KvReadBuffer> owned;
+    model::KvReadBuffer local;
+    ~BufferGuard() {
+      if (pool && owned) pool->release(std::move(owned));
+    }
+    model::KvReadBuffer &get() noexcept { return owned ? *owned : local; }
+  };
+  BufferGuard guard{pool, (!index && pool) ? pool->acquire() : nullptr, {}};
+  model::KvReadBuffer &buffer = guard.get();
   for (const kv::Component part : kv::kAllComponents) {
     const std::shared_ptr<const PartSlot> &copy = restore.parts[static_cast<size_t>(part)];
     if (!copy)

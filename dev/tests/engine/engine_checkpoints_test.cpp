@@ -1197,6 +1197,45 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
           "a request checkpointed within a chunk of the state it resumed from");
 }
 
+void testAnchorCheckpointsResumeMidContextEdits() {
+  test::EngineHarness h({.pages = 4096, .engine = {.prefillAnchorTokens = 16384}});
+  engine::Cache &resources = h.cache;
+  Executor &executor = h.model;
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+
+  // Cold 65K-token prompt (e.g. long agentic codebase context).
+  std::vector<uint32_t> prompt(65001);
+  std::iota(prompt.begin(), prompt.end(), 100);
+  engine.submit(request(501, prompt));
+  h.runUntilIdle();
+  require(events.completedCount == 1 && executor.prefillRows == prompt.size(),
+          "initial 65K prompt failed to prefill");
+  // Non-disposable anchors at 16384, 32768, 49152 survive after prompt completion!
+  require(resources.snapshot().stateCache.entries >= 4,
+          "periodic anchor checkpoints were not retained in StateCache");
+
+  // Mid-file edit at token 51,000: resumes cleanly from exact 49,152 anchor instead of 0!
+  std::vector<uint32_t> editLate = prompt;
+  editLate[51000] ^= 0x5555u;
+  const uint64_t rowsBeforeLate = executor.prefillRows;
+  engine.submit(request(502, editLate));
+  h.runUntilIdle();
+  require(events.completedCount == 2 && events.starts.back() == 49152 &&
+              executor.prefillRows - rowsBeforeLate == editLate.size() - 49152,
+          "mid-context edit at 51K did not resume from 49,152 anchor checkpoint");
+
+  // Earlier mid-file edit at token 35,000: resumes cleanly from exact 32,768 anchor!
+  std::vector<uint32_t> editMid = prompt;
+  editMid[35000] ^= 0xAAAAu;
+  const uint64_t rowsBeforeMid = executor.prefillRows;
+  engine.submit(request(503, editMid));
+  h.runUntilIdle();
+  require(events.completedCount == 3 && events.starts.back() == 32768 &&
+              executor.prefillRows - rowsBeforeMid == editMid.size() - 32768,
+          "mid-context edit at 35K did not resume from 32,768 anchor checkpoint");
+}
+
 } // namespace
 
 std::span<const test::TestCase> checkpointsTests() {
@@ -1228,6 +1267,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testShortSuffixContinuesCheckpointDraftState", testShortSuffixContinuesCheckpointDraftState},
       {"testDefaultCheckpointRestoresLatestCommittedPrefix", testDefaultCheckpointRestoresLatestCommittedPrefix},
       {"testCheckpointsSkipNearResumeAndReplayBoundaries", testCheckpointsSkipNearResumeAndReplayBoundaries},
+      {"testAnchorCheckpointsResumeMidContextEdits", testAnchorCheckpointsResumeMidContextEdits},
   };
   return kTests;
 }

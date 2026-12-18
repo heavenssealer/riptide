@@ -78,8 +78,13 @@ struct EngineConfig final {
   // [64, model::ExecutionLimits::prefillTokenBudget]; zero for the GPU
   // family's default (defaultContendedFloorRows), which the bootstrap sets.
   uint32_t contendedPrefillRows = 0;
-  // The prefill checkpoint interval and the resource wait limit.
+  // The prefill checkpoint interval, periodic non-disposable anchor interval
+  // (0 = disabled; production servers default to kDefaultPrefillAnchorTokens so
+  // mid-context file edits resume near the edit boundary instead of token 0),
+  // and the resource wait limit.
+  static constexpr uint32_t kDefaultPrefillAnchorTokens = 16384;
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
+  uint32_t prefillAnchorTokens = 0;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
   // The governor that admits the engine's memory and whose ledger holds
   // the requests' claims on it (ClaimHandle), which connectToGovernor sets.
