@@ -41,6 +41,7 @@
 namespace splash::metal {
 namespace {
 #include "kitani-kernel.inc"
+#include "mtp-kernel.inc"
 
 // The accelerator entry that backs a Metal device publishes gpu-core-count.
 // The device's registry ID names that entry or a child of it; the first
@@ -1415,6 +1416,7 @@ struct MetalBackend::Impl {
     std::shared_ptr<Residency> residency;
     __strong id<MTLLibrary> library = nil;
     __strong id<MTLLibrary> kitaniLibrary = nil;
+    __strong id<MTLLibrary> mtpLibrary = nil;
     // Looked up for every dispatch when its command is prepared, which the
     // GPU may be waiting for; a hit allocates nothing. Used only by the
     // submitting thread.
@@ -1535,6 +1537,8 @@ struct MetalBackend::Impl {
                     const auto started = AwakeClock::now();
                     try {
                         id<MTLLibrary> selected = library;
+                        if (requested[index].name.starts_with("mtp_") && mtpLibrary)
+                            selected = mtpLibrary;
                         created[index].pipeline = createPipeline(device, selected, requested[index].name,
                                                                  requested[index].constants, staged);
                     } catch (...) {
@@ -2537,6 +2541,18 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
 
         impl_->library = loadLibrary(impl_->device, metallibPath);
         (void)kKitaniShader;
+        {
+            MTLCompileOptions *mtpOpts = [[MTLCompileOptions alloc] init];
+            mtpOpts.languageVersion = MTLLanguageVersion4_0;
+            NSError *mtpError = nil;
+            NSString *mtpSource = [NSString stringWithUTF8String:kMtpShader];
+            impl_->mtpLibrary = [impl_->device newLibraryWithSource:mtpSource options:mtpOpts error:&mtpError];
+            if (!impl_->mtpLibrary) {
+                throw MetalBackendError(
+                    "failed to compile embedded MTP Metal library: " +
+                    std::string(mtpError ? mtpError.localizedDescription.UTF8String : "unknown error"));
+            }
+        }
         impl_->hostStepLibraryPath =
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or

@@ -164,6 +164,10 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   result.target = loadTarget(backend, images, root, result.descriptor, options);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
+  result.float16Weights = options.weights;
+  if (result.descriptor.targetSource == TargetSource::Gguf) {
+    result.targetGgufPaths = findTargetGgufs(root / "target");
+  }
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
                                         result.targetFiles().end());

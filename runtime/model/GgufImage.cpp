@@ -1340,4 +1340,34 @@ StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t c
   return rows;
 }
 
+std::optional<Image> planQwen4MtpImage(const GgufFile &file, const QwenTargetDimensions &geometry,
+                                       PlanOptions options) {
+  if (file.metadata().architecture() != Qwen4ExpGguf::architecture) return std::nullopt;
+  const uint64_t nextn =
+      file.metadata().unsignedValue(std::string(Qwen4ExpGguf::architecture) + ".nextn_predict_layers").value_or(0);
+  if (nextn < 1) return std::nullopt;
+  const uint32_t layerIndex = geometry.layers;
+  const std::string p = prefix(layerIndex);
+  if (!file.find(p + "nextn.eh_proj.weight") || !file.find(p + "nextn.enorm.weight") ||
+      !file.find(p + "nextn.hnorm.weight"))
+    return std::nullopt;
+  // Keep this single MTP layer's experts resident so draft steps never stall on SSD.
+  options.streamExperts = false;
+  Problems problems;
+  Builder b(file, geometry, problems, "mtp-layer.bin", layerIndex, 1u, options);
+  const uint64_t hidden = geometry.hiddenSize;
+  const uint64_t streams = geometry.streamWidth();
+  b.floatNorm(p + "nextn.enorm.weight", hidden);
+  b.floatNorm(p + "nextn.hnorm.weight", streams);
+  b.quantized(p + "nextn.eh_proj.weight", hidden, 2 * hidden);
+  hyperImage(b, geometry, p + "hc_attn", true);
+  mixerImage(b, geometry, p, true);
+  hyperImage(b, geometry, p + "hc_ffn", true);
+  ffnImage(b, geometry, p, layerIndex);
+  hyperImage(b, geometry, p + "nextn.hc_head", false);
+  Image image = b.finish();
+  if (!problems.empty()) return std::nullopt;
+  return image;
+}
+
 } // namespace splash::model::gguf

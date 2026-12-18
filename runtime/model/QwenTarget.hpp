@@ -629,6 +629,13 @@ public:
   // (RuntimeInstrumentation::lastTableRows); none for a target that reads no
   // table.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
+  // Post-last-layer 4-stream fp32 residual scratch buffer (Qwen4 targets), for
+  // zero-copy MTP hidden capture; empty for non-hyper-connected targets.
+  [[nodiscard]] virtual metal::MetalBuffer decodeStreamsBuffer() const noexcept { return {}; }
+  [[nodiscard]] virtual metal::MetalBuffer prefillStreamsBuffer(uint32_t chunk) const noexcept {
+    static_cast<void>(chunk);
+    return {};
+  }
 
 protected:
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,

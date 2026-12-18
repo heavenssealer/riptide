@@ -196,6 +196,8 @@ public:
   };
   static void enablePrismCapture(Runtime &runtime, bool enabled);
   [[nodiscard]] static PrismStepTrace lastPrismStep(const Runtime &runtime, uint32_t lane);
+  [[nodiscard]] static metal::MetalBuffer decodeStreamsBuffer(const Runtime &runtime);
+  [[nodiscard]] static metal::MetalBuffer prefillStreamsBuffer(const Runtime &runtime, uint32_t chunk);
 };
 
 } // namespace splash::model

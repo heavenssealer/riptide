@@ -28,10 +28,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--header", action="store_true")
+    parser.add_argument("--source", default="metal/kernels/shared/moe_gguf_mma.metal")
+    parser.add_argument("--symbol", default="kKitaniShader")
+    parser.add_argument("--define", action="append", default=[])
     args = parser.parse_args()
-    source = expand("metal/kernels/shared/moe_gguf_mma.metal")
-    source = "#define SPLASH_KITANI_PAIR_ONLY 1\n" + source
+    source = expand(args.source)
+    if args.source == "metal/kernels/shared/moe_gguf_mma.metal" and not args.define:
+        source = "#define SPLASH_KITANI_PAIR_ONLY 1\n" + source
+    else:
+        for d in args.define:
+            source = f"#define {d}\n" + source
     if args.header:
-        assert ')KitaniMSL"' not in source
-        source = 'constexpr char kKitaniShader[] = R"KitaniMSL(' + source + ')KitaniMSL";\n'
+        delim = "SplashMSL"
+        assert f'){delim}"' not in source
+        source = f'constexpr char {args.symbol}[] = R"{delim}(' + source + f'){delim}";\n'
     args.output.write_text(source)

@@ -60,6 +60,12 @@ public:
   // The PLE rows of a lane's rows of the last step, each row's heads' in
   // order.
   [[nodiscard]] std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const override;
+  [[nodiscard]] metal::MetalBuffer decodeStreamsBuffer() const noexcept override {
+    return steps_.verifyScratch(decodeStorageRows(geometry_.lanes)).streams;
+  }
+  [[nodiscard]] metal::MetalBuffer prefillStreamsBuffer(uint32_t chunk) const noexcept override {
+    return steps_.prefillScratch(chunk).streams;
+  }
 
 private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).

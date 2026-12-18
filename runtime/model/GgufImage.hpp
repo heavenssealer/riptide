@@ -468,4 +468,11 @@ struct Section final {
 // GGUF.
 [[nodiscard]] StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns);
 
+// Plans the optional Qwen4 MTP (nextn) layer image ("mtp-layer.bin") from
+// `file` when `qwen4exp.nextn_predict_layers >= 1` and blk.<layers>.nextn.*
+// tensors are present. Returns nullopt when absent or incompatible.
+[[nodiscard]] std::optional<Image> planQwen4MtpImage(const GgufFile &file,
+                                                     const QwenTargetDimensions &geometry,
+                                                     PlanOptions options);
+
 } // namespace splash::model::gguf

@@ -66,6 +66,9 @@ struct LoadedModel final {
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
+  // Optional GGUF target file paths & float16 weight mode (for bundled MTP draft head loading).
+  std::vector<std::filesystem::path> targetGgufPaths;
+  gguf::Float16Weights float16Weights = gguf::Float16Weights::Published;
 
   [[nodiscard]] const std::string &name() const noexcept {
     return descriptor.name;

@@ -11,6 +11,7 @@
 #include "model/KvHistoryStream.hpp"
 #include "model/LookupProposals.hpp"
 #include "model/ModelPools.hpp"
+#include "model/Qwen4MtpDraft.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
@@ -577,6 +578,7 @@ struct Runtime::Impl {
   ops::Sampling sampling;
   std::unique_ptr<QwenTarget> targetModel;
   DFlashDraft draftModel;
+  std::unique_ptr<Qwen4MtpDraft> mtpDraft;
   // The acceptance model and costs a decode cycle's rows follow
   // (--verify-rows auto): its step's rows, by the costs the start measures
   // (StepCosts), each of which a lane holds it verifies, or for a target
@@ -1139,6 +1141,16 @@ struct Runtime::Impl {
       pools.push_back(&visionPool);
       pools.push_back(&embeddingsPool);
     }
+    if (const auto *q4Layout = std::get_if<Qwen4ExpLayout>(&model.descriptor.target);
+        q4Layout && !model.targetGgufPaths.empty()) {
+      mtpDraft = Qwen4MtpDraft::loadOptional(backend, model.targetGgufPaths, *q4Layout, operators,
+                                             geometry.target.lanes, model.float16Weights);
+      if (mtpDraft) {
+        logLine("Loaded Qwen4 blk.40 MTP draft head (",
+                (mtpDraft->weightBytes() + (1ULL << 19)) >> 20, " MiB, mode=",
+                mtpDraft->mode() == Qwen4MtpDraft::Mode::Force ? "force" : "auto", ")");
+      }
+    }
     preparePolicyPipelines();
   }
 
@@ -1321,6 +1333,7 @@ struct Runtime::Impl {
   // A resident request returns its lane's buffers to the pool, and its
   // floor of the hot block cache.
   void releaseLane(Request &entry) {
+    if (mtpDraft) mtpDraft->resetLane(entry.stateLane);
     if (entry.resultInvalid)
       states.clearDraftRings(entry.stateLane);
     states.releaseLane(entry.stateLane, entry.id);
@@ -2629,6 +2642,7 @@ struct Runtime::Impl {
     std::array<std::vector<DispatchDraftCaptureSpan>, kLaneCount> captures{};
     std::array<std::vector<PrefillStateCapture>, kLaneCount> stateCaptures{};
     std::array<MetalBuffer, kLaneCount> lastRows{};
+    std::array<uint32_t, kLaneCount> mtpCaptured{};
   };
 
   // Whether every value of a BF16 row is finite.
@@ -2816,6 +2830,13 @@ struct Runtime::Impl {
         if (const auto selection = finishPrompt(graph, *entries[lane], items[lane], lastRow, lane))
           selections[selectionCount++] = *selection;
         outputs.lastRows[lane] = lastRow;
+        if (mtpDraft && items[lane].logicalPosition + items[lane].tokenCount == entries[lane]->promptTokens &&
+            !entries[lane]->replayingGeneration && entries[lane]->scoreTokens.empty()) {
+          if (const MetalBuffer streams = targetModel->prefillStreamsBuffer(c)) {
+            outputs.mtpCaptured[lane] = mtpDraft->addCapturePrefillSuffix(
+                graph, entries[lane]->stateLane, streams, last.rowBegin, last.part.tokenCount);
+          }
+        }
       }
       for (const auto [partChunk, partSequence] : parts[lane]) {
         const PrefillSequence &part = chunks[partChunk].sequences[partSequence];
@@ -2951,9 +2972,8 @@ struct Runtime::Impl {
   // its host chain (`proposals`), no deeper than depths[lane], and the rows
   // of the trees it verifies, the best by the acceptance model's estimates
   // that the step holds, none past an anchor estimated below `floor`.
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
-  // A plain step's rows (RuntimeInstrumentation::skipDraft): each lane's
-  // `rows` rows from row lane x rows, a chain that all hold its anchor, laid
+  // A plain step's rows (L=1 draft-skip or RuntimeInstrumentation::skipDraft): each
+  // lane's `rows` rows from row lane x rows, a chain that all hold its anchor, laid
   // out as draft_verify_rows lays out a chain of the lane's tree (row d at
   // depth d, its parent row d - 1, the rows before it its path); and the
   // lane's tree of as many rows with no draw, which the verify's sampling and
@@ -2976,9 +2996,10 @@ struct Runtime::Impl {
       *contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size") = rows;
       std::fill_n(contents<uint8_t>(decodeArena->get(lane, DecodeTensor::DraftTreeDraws), "draft tree draws"),
                   rows * SPLASH_TREE_CHILDREN, uint8_t{0xff});
+      std::fill_n(contents<float>(decodeArena->get(lane, DecodeTensor::DraftTreeScores), "draft tree scores"),
+                  2 * rows, -1.0F);
     }
   }
-#endif
 
   void encodeDraftBatchGraph(CommandGraph &graph,
                              std::span<Request *const> entries,
@@ -3520,6 +3541,16 @@ struct Runtime::Impl {
 #endif
     encodeDraftStateCommitBatch(graph, entries, items, step);
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
+    if (mtpDraft) {
+      if (const MetalBuffer decStreams = targetModel->decodeStreamsBuffer()) {
+        const MetalBuffer layout = decodeArena->batchSlice(DecodeTensor::LaneLayout, step.lanes);
+        const MetalBuffer retained = decodeArena->batchSlice(DecodeTensor::RetainedRows, step.lanes);
+        for (uint32_t lane = 0; lane < entries.size(); ++lane) {
+          mtpDraft->addCaptureAfterVerify(graph, entries[lane]->stateLane, lane, decStreams, layout, retained,
+                                          maximumRetained[lane]);
+        }
+      }
+    }
   }
 
   // The embedding of the lanes' first `rows` tokens into `output`'s rows, the
@@ -3578,7 +3609,8 @@ struct Runtime::Impl {
   std::vector<ModelStepResult> finalizeDecode(
       std::span<DecodeLaneResult> lanes, std::span<const ModelBatchItem> items,
       CommandTiming timing, SpilledKvReads &reads, const ops::StepRows &step,
-      std::optional<AwakeClock::time_point> planned, bool constrained) {
+      std::optional<AwakeClock::time_point> planned, bool constrained,
+      bool usedMtp = false, uint32_t mtpIngestedRows = 0, bool skippedDraft = false) {
     reads.end();
     std::array<std::vector<uint64_t>, kLaneCount> unreadable = unreadableBlocks(reads);
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
@@ -3620,7 +3652,8 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       commits = commits && lanes[lane].failure.empty() && unreadable[lane].empty();
     const auto learning = AwakeClock::now();
-    for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep; ++lane) {
+    for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep && !usedMtp && !skippedDraft;
+         ++lane) {
       const DecodeLaneResult &laneResult = lanes[lane];
       Request &entry = *laneResult.request;
       if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
@@ -3641,7 +3674,7 @@ struct Runtime::Impl {
       if (!outcome.verified.empty())
         lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
-    if (verifyBudget && commits && !forcedStep) {
+    if (verifyBudget && commits && !forcedStep && !usedMtp && !skippedDraft) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         const DecodeLaneResult &laneResult = lanes[lane];
@@ -3740,6 +3773,25 @@ struct Runtime::Impl {
         result.capturedStates.push_back(states.seal(*laneResult.capture, laneResult.captureLengths));
     }
 
+    if (commits && mtpDraft) {
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+      if (!plainRows)
+#endif
+      {
+        if (usedMtp && !items.empty()) {
+          mtpDraft->noteMtpDrafted(lanes[0].request->stateLane, mtpIngestedRows);
+        }
+        for (uint32_t lane = 0; lane < items.size(); ++lane) {
+          mtpDraft->noteAfterVerify(lanes[lane].request->stateLane, lanes[lane].retained);
+        }
+        if (items.size() == 1 && !constrained && !skippedDraft && !samplingEnabled(*lanes[0].request) &&
+            !lanes[0].request->thinking && !results.empty() && results[0].failure.empty()) {
+          mtpDraft->observeCycle(lanes[0].request->stateLane, usedMtp, lanes[0].retained,
+                                 timing.wallSeconds * 1000.0, results[0].outputTokens);
+        }
+      }
+    }
+
     counters.lastDecodeGpuSeconds = timing.gpuSeconds;
     counters.totalDecodeGpuSeconds += timing.gpuSeconds;
     counters.lastDecodeWallSeconds = timing.wallSeconds;
@@ -3763,13 +3815,13 @@ struct Runtime::Impl {
     const auto sampled = [&] {
       return std::chrono::duration<double, std::milli>(AwakeClock::now() - *planned - learned).count();
     };
-    if (costLine && planned && commits) {
+    if (costLine && planned && commits && !usedMtp && !skippedDraft) {
       const double sample = sampled();
       costLine->observe(step.lanes, constrained, laid, retained, sample);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
       stepChoices.back().sampleMilliseconds = sample;
 #endif
-    } else if (stepCosts && planned && commits && laid == step.rows) {
+    } else if (stepCosts && planned && commits && !usedMtp && !skippedDraft && laid == step.rows) {
       std::array<uint32_t, kLaneCount> laneRows{};
       std::array<uint64_t, kLaneCount> contexts{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
@@ -4125,6 +4177,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.resident = true;
   entry.images = std::move(images);
   entry.restoredTokens = request.restoredTokens;
+  if (impl_->mtpDraft) impl_->mtpDraft->resetLane(stateLane);
   if (impl_->sgfActive()) {
     if (!impl_->restoreSgfContinuation(stateLane, request)) {
       impl_->sgfContinuations[stateLane].valid = false;
@@ -4160,6 +4213,7 @@ void Runtime::finishRestore(uint64_t requestId, uint32_t restoredPrefixLength,
     throw std::invalid_argument("restore stops before images its activation left out");
   if (!restoreDraftState)
     ++impl_->counters.draftStateRestoreSkipped;
+  if (impl_->mtpDraft) impl_->mtpDraft->resetLane(entry.stateLane);
   const QwenLogicalLengths &lengths =
       impl_->states.metadata(entry.stateLane).lengths;
   if (lengths.targetTokens != restoredPrefixLength ||
@@ -4502,8 +4556,11 @@ Runtime::prefillAsync(const BatchPlan &plan,
       }
       if (entry.promptComplete)
         entry.replayingGeneration = false;
-      if (result.failure.empty())
+      if (result.failure.empty()) {
+        if (impl->mtpDraft && outputs.mtpCaptured[lane] > 0)
+          impl->mtpDraft->notePrefillSuffix(entry.stateLane, outputs.mtpCaptured[lane]);
         result.capturedStates = impl->sealStates(entry, outputs.stateCaptures[lane]);
+      }
       results.push_back(std::move(result));
     }
 
@@ -4658,7 +4715,26 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // The cycle's rows, which every one of its commands lays out alike.
   const StepCosts::Choice choice = impl_->chooseStep(curves, std::span(holds).first(width),
                                                      std::span(stepHistoryPositions).first(width), constrained);
-  const ops::StepRows step = choice.step;
+  bool useMtp = false;
+  uint32_t mtpIngestedRows = 0;
+  if (impl_->mtpDraft && width == 1 && !constrained && !impl_->forcedStep && !impl_->sgfActive() &&
+      !Impl::samplingEnabled(*requests[0]) && !requests[0]->thinking && !proposals[0].forced &&
+      (requests[0]->maxNewTokens - requests[0]->generatedTokens) >= 2) {
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (!impl_->plainRows)
+#endif
+    {
+      const bool allowAuto = impl_->verifyBudget.has_value();
+      useMtp = impl_->mtpDraft->shouldUseMtp(requests[0]->stateLane, allowAuto);
+    }
+  }
+  const ops::StepRows step = useMtp ? stepOf(1, 2) : choice.step;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+  const bool isPlain = impl_->plainRows.has_value();
+#else
+  constexpr bool isPlain = false;
+#endif
+  const bool skipDraftOnly = !isPlain && !useMtp && !constrained && step.rows == width && step.laneCap == 1;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   if ((impl_->stepCosts || impl_->costLine) && !impl_->forcedStep) {
     uint32_t chances = 0;
@@ -4708,15 +4784,28 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
   const std::span<Impl::Request *const> entries(requests.data(), width);
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
-  // A plain step runs no draft: the host lays its rows out.
-  if (impl_->plainRows) {
+  if (isPlain) {
     if (constrained)
       throw std::logic_error("a plain decode step takes no constrained lane");
     impl_->layOutAnchors(entries, step.laneCap);
-  } else
-#endif
-  {
+  } else if (skipDraftOnly) {
+    impl_->layOutAnchors(entries, 1);
+  } else if (useMtp) {
+    const auto &q4Weights = std::get<Qwen4ExpWeights>(impl_->model.target);
+    const Qwen4MtpDraft::VerifyWriteBuffers verifyOut{
+        .inputTokens = impl_->decodeArena->batchSlice(DecodeTensor::InputTokens, 1),
+        .treeRows = impl_->decodeArena->batchSlice(DecodeTensor::TreeRows, 1),
+        .verifySources = impl_->decodeArena->batchSlice(DecodeTensor::VerifySources, 1),
+        .laneLayout = impl_->decodeArena->get(0, DecodeTensor::LaneLayout),
+        .draftTreeSizes = impl_->decodeArena->get(0, DecodeTensor::DraftTreeSizes),
+        .draftTreeDraws = impl_->decodeArena->get(0, DecodeTensor::DraftTreeDraws),
+        .draftTreeScores = impl_->decodeArena->get(0, DecodeTensor::DraftTreeScores)};
+    mtpIngestedRows = impl_->mtpDraft->addCatchUpDraftAndWriteVerify(
+        draft, requests[0]->stateLane, *requests[0]->pendingToken, requests[0]->tokens, q4Weights.tokenEmbedding,
+        q4Weights.logitsProjection, impl_->prefillArena->get(PrefillTensor::TargetInverseFrequencies),
+        impl_->geometry.target.ropeScaling.attentionFactor(), verifyOut);
+    impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
+  } else {
     // The draft's RoPE rows alone: the target's follow the layout the cycle's
     // selector writes (encodeBatchVerifyInput).
     impl_->addRopeTables(draft, {}, 0, impl_->decodeArena->batchSlice(DecodeTensor::DraftPositions, width),
@@ -4768,19 +4857,19 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // A cycle the costs chose, with no constrained lane, gives the cost of
   // passes over history a sample, and one a streamed-expert target's line
   // sized its line, constrained or not (finalizeDecode).
-  const bool samples = !impl_->forcedStep && (impl_->costLine || (impl_->stepCosts && !constrained));
+  const bool samples = !impl_->forcedStep && !useMtp && !skipDraftOnly &&
+                       (impl_->costLine || (impl_->stepCosts && !constrained));
   auto finish = [impl, lanes = std::move(lanes), reads, items = std::move(copiedItems), step,
-                 planned = samples ? std::optional(planned) : std::nullopt,
-                 constrained](CommandTiming timing) mutable {
-    return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained);
+                 planned = samples ? std::optional(planned) : std::nullopt, constrained, useMtp,
+                 mtpIngestedRows, skipDraftOnly](CommandTiming timing) mutable {
+    return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained, useMtp,
+                                mtpIngestedRows, skipDraftOnly);
   };
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
-  // A plain step has no draft part: its command is the target's alone.
-  if (impl_->plainRows) {
+  // A plain or L=1 draft-skipped step has no draft part: its command is the target's alone.
+  if (isPlain || skipDraftOnly) {
     CommandTicket command = impl_->backend.submitCommandAsync(targetPart(), std::move(completion));
     return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
   }
-#endif
   CommandTicket command = impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion));
   return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
 }
@@ -5853,6 +5942,14 @@ RuntimeInstrumentation::PrismStepTrace RuntimeInstrumentation::lastPrismStep(con
     }
   }
   return out;
+}
+
+metal::MetalBuffer RuntimeInstrumentation::decodeStreamsBuffer(const Runtime &runtime) {
+  return runtime.impl_->targetModel->decodeStreamsBuffer();
+}
+
+metal::MetalBuffer RuntimeInstrumentation::prefillStreamsBuffer(const Runtime &runtime, uint32_t chunk) {
+  return runtime.impl_->targetModel->prefillStreamsBuffer(chunk);
 }
 #endif
 

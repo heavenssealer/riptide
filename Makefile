@@ -341,6 +341,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen3_8.cpp \
 	runtime/model/Qwen4Exp.cpp \
 	runtime/model/Qwen4Loop.cpp \
+	runtime/model/Qwen4MtpDraft.cpp \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
@@ -413,11 +414,15 @@ $(BUILD)/kitani-kernel.inc: dev/tools/kitani_metal_source.py runtime/metal/kerne
 	@mkdir -p $(dir $@)
 	python3 $< --header $@
 
-$(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/kitani-kernel.inc
+$(BUILD)/mtp-kernel.inc: dev/tools/kitani_metal_source.py runtime/metal/kernels/decode/mtp.metal $(KERNEL_HEADERS)
+	@mkdir -p $(dir $@)
+	python3 $< --header --source metal/kernels/decode/mtp.metal --symbol kMtpShader $@
+
+$(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/kitani-kernel.inc $(BUILD)/mtp-kernel.inc
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) -I$(BUILD) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/kitani-kernel.inc
+$(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/kitani-kernel.inc $(BUILD)/mtp-kernel.inc
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) -I$(BUILD) $(ENGINE_DEPFLAGS) \
 		-DSPLASH_BACKEND_INSTRUMENTATION=1 -c $< -o $@
