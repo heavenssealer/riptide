@@ -60,25 +60,27 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
 // row mask holds (`attended`). Takes 32 x G threads; every thread reaches
 // each barrier.
 template <uint KVHeads, uint QueryHeadsPerKVHead, typename CacheElement, bool Located = false,
-          bool HasWellBias = false>
+          bool HasWellBias = false, uint Rows = SPLASH_ATTENTION_TILE_ROWS>
 __attribute__((always_inline)) inline void sparse_tile(
     device const bfloat *tile_queries, device const SplashKvPage *page_table, SplashKvLayer kv, uint kv_head,
     uint first_position, uint active_rows, device const uint *list, uint count, device const uint *locations,
     device const SplashKvPage *location_pages, uint splits, uint split, device float *partials,
     device float *statistics, ulong slot, threadgroup SparseScratch<CacheElement> &scratch,
     SplashAttentionTree tree, device const uint *attended, uint sg, uint lane,
-    device const float *well_bias = nullptr, uint well_bias_stride = 0) {
+    device const float *well_bias = nullptr, uint well_bias_stride = 0, uint first_row = 0) {
   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
   constexpr uint G = QueryHeadsPerKVHead;
-  constexpr uint M = 8 * G;
+  constexpr uint SlotM = SPLASH_ATTENTION_TILE_ROWS * G;
+  constexpr uint M = Rows * G;
+  constexpr uint Threads = (M / 8) * 32;
   constexpr uint N = 32;
   constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
   constexpr uint BlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   constexpr uint PageBlocks = SplashKvPageTokens / BlockTokens;
-  constexpr uint AllRows = (1u << 8) - 1u;
+  constexpr uint AllRows = (1u << Rows) - 1u;
   static_assert(D == 256, "fragment maps assume D = 256");
-  static_assert(SPLASH_ATTENTION_TILE_ROWS == 8 && SPLASH_ATTENTION_BLOCK_ROW_BITS == 8,
-                "one simdgroup per G fused rows of an eight-row tile");
+  static_assert(SPLASH_ATTENTION_TILE_ROWS == 8 && M % 8 == 0,
+                "one simdgroup per eight fused rows of a sparse tile or part");
   const uint per_split = splash_sparse_split_entries(count, splits);
   const uint begin = split * per_split;
   if (begin >= count)
@@ -138,7 +140,7 @@ __attribute__((always_inline)) inline void sparse_tile(
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    sparse_gather_values<KVHeads, CacheElement>(scratch, addressing, thread_index, 32 * G);
+    sparse_gather_values<KVHeads, CacheElement>(scratch, addressing, thread_index, Threads);
 
     // Quick uniform check: does any row owned by this simdgroup attend any of
     // the even blocks {0,2,4,6} (s=0,1) or odd blocks {1,3,5,7} (s=2,3)?
@@ -314,14 +316,15 @@ __attribute__((always_inline)) inline void sparse_tile(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  device float *target = partials + slot * M * D;
+  const ulong part = slot * SlotM + first_row * G;
+  device float *target = partials + part * D;
 #pragma unroll
   for (uint d = 0; d < 32; ++d) {
     target[row * D + 8 * d + fm] = output[d].x;
     target[(row + 1) * D + 8 * d + fm] = output[d].y;
   }
   if (fm == 0) {
-    device float *stat = statistics + (slot * M + row) * 2;
+    device float *stat = statistics + (part + row) * 2;
     stat[0] = row_max.x;
     stat[1] = row_sum.x;
     stat[2] = row_max.y;

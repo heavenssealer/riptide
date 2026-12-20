@@ -389,7 +389,7 @@ void AneMixer::joinInput(metal::CommandGraph &graph, uint32_t layer, uint32_t sl
             {ANE_MIXER_UNPACK_THREADS, 1, 1});
   for (const QuantizedSegment &tail : ld.inputFloatTails) {
     addGgufFloat(graph, normalized, tail, packedDst, rows, dstStride, tail.columnOffset, FloatOutput::BFloat16,
-                 linear.ggufFloatTile(rows, tail.outputSize, tail.formatId));
+                 linear.floatPlan(rows, tail));
   }
 }
 

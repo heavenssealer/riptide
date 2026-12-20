@@ -1,4 +1,5 @@
 #include "engine/NativeArguments.hpp"
+#include "Supervision.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -10,9 +11,6 @@
 
 namespace splash::engine {
 namespace {
-
-constexpr uint32_t kMaximumPrefillBoundMilliseconds = 600'000;
-
 
 template <typename T>
 bool parsePositive(std::string_view value, T &result) {
@@ -77,11 +75,15 @@ double parseDecodeShare(std::string_view value) {
   return result;
 }
 
-double parseAneFfnShare(std::string_view value) {
-  double result = 0.0;
-  if (!parseFinite(value, result) || !(result >= 0.0 && result < 1.0))
-    throw UsageError("--ane-ffn-share requires a share in [0, 1)");
-  return result;
+// G in whole milliseconds from 1 to the loop-stall budget
+// (supervision::kLoopStall), past which the server takes a silent engine for
+// hung.
+double parseDecodeGap(std::string_view value) {
+  uint32_t milliseconds = 0;
+  if (!parsePositive(value, milliseconds) || milliseconds > supervision::kLoopStall.count())
+    throw UsageError("--decode-gap requires whole milliseconds in [1, " +
+                     std::to_string(supervision::kLoopStall.count()) + "]");
+  return milliseconds;
 }
 
 // BYTES|auto|off, as the server writes the memory of a store of streamed
@@ -140,15 +142,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       throw UsageError("MAX_CACHE_DISK_BYTES must be a nonnegative integer");
   }
   // Options follow as --name value pairs; a missing value fails its check.
-  bool boundPrefill = true;
-  uint32_t prefillBound = 0;
   for (; next < argc; next += 2) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
     if (option == "--kv-format") {
-      if (value != "int8" && value != "bf16")
-        throw UsageError("--kv-format requires int8 or bf16");
-      result.kvFormat = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+      const std::optional<kv::Format> format = kv::parseFormat(value);
+      if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
+      result.kvFormat = *format;
     } else if (option == "--state-format") {
       if (value != "fp32" && value != "bf16")
         throw UsageError("--state-format requires fp32 or bf16");
@@ -160,8 +160,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.exactCachedStates = value == "exact";
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
+    } else if (option == "--decode-gap") {
+      result.decodeGapMilliseconds = parseDecodeGap(value);
     } else if (option == "--max-image-patches") {
       result.maxImagePatches = parseMaxImagePatches(value);
+    } else if (option == "--max-video-bytes") {
+      if (!parsePositive(value, result.maxVideoBytes))
+        throw UsageError("--max-video-bytes requires a positive integer byte count");
     } else if (option == "--persistent-cache") {
       if (value != "on" && value != "off")
         throw UsageError("--persistent-cache requires on or off");
@@ -186,6 +191,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.preventIdleSleep = value == "prevent";
     } else if (option == "--ple-memory") {
       result.pleMemory = parseStreamedSetting(option, value);
+    } else if (option == "--ple-file-cache") {
+      if (value != "on" && value != "off" && value != "auto")
+        throw UsageError("--ple-file-cache requires on, off or auto");
+      result.pleFileCache = value == "on"     ? model::TableFileCache::On
+                            : value == "auto" ? model::TableFileCache::Auto
+                                              : model::TableFileCache::Off;
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {
@@ -201,30 +212,6 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "on" && value != "off")
         throw UsageError("--ane requires on or off");
       result.neuralEngine = value == "on";
-    } else if (option == "--ane-ffn-share") {
-      result.aneFfnShare = parseAneFfnShare(value);
-    } else if (option == "--ane-ffn-minimum-rows") {
-      uint32_t rows = 0;
-      if (!parsePositive(value, rows))
-        throw UsageError("--ane-ffn-minimum-rows requires a positive row count");
-      result.aneFfnMinimumRows = rows;
-    } else if (option == "--prefill-mode") {
-      if (value != "bounded" && value != "full")
-        throw UsageError("--prefill-mode requires bounded or full");
-      boundPrefill = value == "bounded";
-    } else if (option == "--prefill-bound-ms") {
-      if (!parsePositive(value, prefillBound) || prefillBound > kMaximumPrefillBoundMilliseconds)
-        throw UsageError("--prefill-bound-ms requires 1 to 600000");
-    } else if (option == "--prefill-bound-scope") {
-      if (value != "buffer" && value != "command")
-        throw UsageError("--prefill-bound-scope requires buffer or command");
-      result.prefillBoundPerBuffer = value == "buffer";
-    } else if (option == "--contended-prefill-rows") {
-      if (!parsePositive(value, result.contendedPrefillRows) ||
-          !isValidContendedFloorRows(result.contendedPrefillRows))
-        throw UsageError("--contended-prefill-rows requires a power of two in [" +
-                         std::to_string(kMinimumContendedPrefillRows) + ", " +
-                         std::to_string(model::ExecutionLimits::prefillTokenBudget) + "]");
     } else if (option == "--ane-calibration") {
       if (value != "again")
         throw UsageError("--ane-calibration requires again");
@@ -241,6 +228,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "auto" && value != "all")
         throw UsageError("--verify-rows requires auto or all");
       result.verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+    } else if (option == "--gpu-share") {
+      if (!parsePositive(value, result.gpuSharePercent) || result.gpuSharePercent < kLeastGpuSharePercent ||
+          result.gpuSharePercent > 100)
+        throw UsageError("--gpu-share requires a percent in [" + std::to_string(kLeastGpuSharePercent) + ", 100]");
     } else if (option == "--max-concurrent-requests") {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
@@ -253,17 +244,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       throw UsageError("unexpected argument " + std::string(option));
     }
   }
-  result.prefillCommandMilliseconds = !boundPrefill   ? kUnboundedPrefillCommand
-                                      : prefillBound ? static_cast<double>(prefillBound)
-                                                     : kDefaultPrefillCommandMilliseconds;
   if (result.persistentCache && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (result.maxCacheDiskWritesBytes && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--max-cache-disk-writes requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
-  if (result.aneFfnMinimumRows && !result.aneFfnShare)
-    throw UsageError("--ane-ffn-minimum-rows requires --ane-ffn-share");
-  if (result.aneFfnShare && !result.neuralEngine)
-    throw UsageError("--ane-ffn-share requires --ane on");
   if (result.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !result.maxCacheDisk.automatic &&
       !result.maxCacheDisk.bytes)
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");

@@ -57,10 +57,14 @@ Timing share(uint32_t aneUnits, uint32_t units, uint32_t rows, bool half, const 
 
 } // namespace
 
-Timings time(uint32_t units, uint32_t rows, const Readers &read) {
+// Up to 40 units of 512 channels, the units nearest the shares themselves,
+// Qwen3.8-27B's 14 and 27 of 34: the low share's are never more than half
+// the high one's, rounded up, and the high one's are within the limit.
+Timings time(uint32_t units, uint32_t rows, const Readers &read, uint32_t limited) {
+  const uint32_t high = std::min(nearestUnits(kTimedShares[1], units), limited);
   Timings timings;
-  timings.low = share(nearestUnits(kTimedShares[0], units), units, rows, false, read);
-  timings.high = share(nearestUnits(kTimedShares[1], units), units, rows, true, read);
+  timings.low = share(std::min(nearestUnits(kTimedShares[0], units), (high + 1) / 2), units, rows, false, read);
+  timings.high = share(high, units, rows, true, read);
   timings.gpuAlone = timings.high.alone;
   timings.highHalf = read.split(rows / 2, read.alone(rows / 2));
   return timings;
@@ -130,8 +134,6 @@ Model refit(Model model, double share, double split) {
   return model;
 }
 
-bool gainsEnough(double split, double gpuAlone) noexcept { return split <= (1.0 - kMinimumGain) * gpuAlone; }
-
 // The units whose T, or T a unit either way, is least at its longest: the
 // timings can put T's least a unit off, and a unit past where the ANE's part
 // takes the longer costs the ANE's time per unit, a unit short of it the
@@ -154,7 +156,7 @@ std::optional<uint32_t> choose(const Model &model, double gpuAlone, uint32_t uni
   uint32_t chosen = 1;
   for (uint32_t aneUnits = 2; aneUnits <= maxAneUnits; ++aneUnits)
     if (longest(aneUnits) < longest(chosen)) chosen = aneUnits;
-  if (!gainsEnough(at[chosen], gpuAlone)) return std::nullopt;
+  if (!(at[chosen] <= (1.0 - kMinimumGain) * gpuAlone)) return std::nullopt;
   return chosen;
 }
 
@@ -207,12 +209,13 @@ Calibration refused(const std::optional<Calibration> &recalled, Calibration kept
 std::string Calibration::nextStart(const std::optional<Calibration> &record) {
   if (record && record->aneUnits) return "the next start sets it up as calibrated";
   if (record && record->refusals == kRefusals)
-    return "starts leave the GPU alone until Splash, macOS or the model changes";
+    return "starts leave the GPU alone until Splash, macOS or the model changes, or until a start with splash serve "
+           "--recalibrate-ane, or the app's Recalibrate Neural Engine setting, calibrates the split again";
   return "the next start calibrates again";
 }
 
 std::string Calibration::withoutSplit() const {
-  return "the Neural Engine refused its split twice; " + nextStart(*this);
+  return "the Neural Engine refused its split twice in a row; " + nextStart(*this);
 }
 
 std::string Calibration::text() const {

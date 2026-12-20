@@ -409,8 +409,8 @@ void Qwen4MtpDraft::addMix(metal::CommandGraph &graph, const Qwen4HyperWeights &
   const ops::LinearScratch ls{
       scratch_.linearInput, scratch_.linearSums, scratch_.linearPartials, scratch_.linearCounters, {}};
   ops::HyperConnection::addNorm(graph, scratch_.streams, hyper.norm, hyper.inject, scratch_.normalized,
-                                scratch_.weights, hs, rows, operators_.hyperNormTile(rows),
-                                combines ? scratch_.branch : metal::MetalBuffer{});
+                                scratch_.weights, hs, rows, combines ? scratch_.branch : metal::MetalBuffer{},
+                                {}, operators_.hyperNormGroupRows(rows));
   const ops::LinearPlan downPlan = lin.plan(hyper.down, rows);
   const ops::LinearPlan upPlan = lin.plan(hyper.up, rows);
   const bool lowTableInDown = upPlan.input() == ops::LinearInput::Table16F &&
@@ -485,7 +485,7 @@ void Qwen4MtpDraft::addForward(metal::CommandGraph &graph, uint32_t lane, uint32
   const RopeTableParams ropeParams{rows, 0u, ropeScale};
   ops::RoPE::addTables(graph, scratch_.positions, scratch_.positions, ropeInverseFrequencies, ropeInverseFrequencies,
                        scratch_.ropeCos, scratch_.ropeSin, scratch_.ropeCos, scratch_.ropeSin, ropeParams,
-                       kMaxIngestRows, true, layout_.rotaryPairs);
+                       kMaxIngestRows, layout_.rotaryPairs);
 
   // 5. Attention hyper-connection mix -> QKV projection -> Q/K norm + RoPE + KV write -> GQA + gate -> O proj.
   addMix(graph, weights_.mixerHyper, scratch_.mixed, rows, false, nullptr);

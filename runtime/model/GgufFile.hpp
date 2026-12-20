@@ -98,27 +98,13 @@ struct GgufMetadata {
   std::map<std::string, uint64_t, std::less<>> unsigneds;
   std::map<std::string, double, std::less<>> floats;
   std::map<std::string, std::string, std::less<>> strings;
-  // Every key of the first file by its GGUF value type, whether or not a map
-  // above keeps its value (an array's is not): a key is told present though
-  // its value is not kept, and of another type than a check expects rather
-  // than missing.
-  std::map<std::string, uint32_t, std::less<>> types;
 
-  [[nodiscard]] bool contains(std::string_view key) const { return types.contains(key); }
-  // The value of a key of a GGUF integer type (no bool, float, string or
-  // array) that is not negative; none for any other key.
-  [[nodiscard]] std::optional<uint64_t> integerValue(std::string_view key) const;
   [[nodiscard]] std::optional<uint64_t> unsignedValue(std::string_view key) const;
   [[nodiscard]] std::optional<double> floatValue(std::string_view key) const;
   [[nodiscard]] std::optional<std::string> stringValue(std::string_view key) const;
   // general.architecture, empty when the metadata names none.
   [[nodiscard]] std::string architecture() const;
 };
-
-// What a GgufFile's sources hold: whole GGUF files, whose tensor data must
-// lie in them, or only their headers, as the installer copies them before any
-// download for the engine's model check, which plans the target from them.
-enum class GgufContents : uint8_t { Files, Headers };
 
 class GgufFile final {
 public:
@@ -129,7 +115,7 @@ public:
   // whose split.* keys must describe these files (a part read alone is
   // refused), and every file's tensors, each tagged with its file. Of
   // headers alone, where its tensor data starts is not set.
-  explicit GgufFile(std::span<WeightSource *const> sources, GgufContents contents = GgufContents::Files);
+  explicit GgufFile(std::span<WeightSource *const> sources, SourceContents contents = SourceContents::Files);
 
   [[nodiscard]] const WeightSource &source() const noexcept { return *sources_.front(); }
   [[nodiscard]] const WeightSource &source(uint32_t file) const { return *sources_.at(file); }
@@ -143,7 +129,7 @@ public:
   [[nodiscard]] const GgufTensor &require(std::string_view name) const;
 
 private:
-  void parse(WeightSource &source, uint32_t file, GgufContents contents);
+  void parse(WeightSource &source, uint32_t file, SourceContents contents);
   std::vector<WeightSource *> sources_;
   GgufMetadata metadata_;
   std::map<std::string, std::vector<double>, std::less<>> arrays_;
@@ -162,7 +148,7 @@ private:
 // copies nor moves.
 class OpenGguf final {
 public:
-  explicit OpenGguf(const std::vector<std::filesystem::path> &paths, GgufContents contents = GgufContents::Files);
+  explicit OpenGguf(const std::vector<std::filesystem::path> &paths, SourceContents contents = SourceContents::Files);
   OpenGguf(const OpenGguf &) = delete;
   OpenGguf &operator=(const OpenGguf &) = delete;
 

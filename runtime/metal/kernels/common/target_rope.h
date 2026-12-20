@@ -8,7 +8,7 @@ using namespace metal;
 // its cosine and sine, Qwen3.5's interleaved M-RoPE taking frequency `pair` on
 // axis pair % 3, both scaled by `scale`, YaRN's attention factor (1 without
 // YaRN). The table builders and block indexer use the same rotation.
-template <bool Precise>
+template <bool Precise = false>
 inline float2 target_rope_pair(uint3 position, device const float *inverse_frequencies, uint pair,
                                float scale) {
   const float angle = float(position[pair % 3]) * inverse_frequencies[pair];

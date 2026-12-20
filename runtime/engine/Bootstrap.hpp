@@ -124,9 +124,7 @@ struct RuntimeBootstrapConfig {
     // A relaunch serves its context (RuntimeResourcesConfig::relaunchContext)
     // as far as the memory plan holds it. Otherwise a zero engine maxContext
     // is what the plan holds, as serve's default, and another one larger
-    // than the plan holds fails the bootstrap. A zero engine
-    // contendedPrefillRows is the default floor of this Mac's GPU family
-    // (defaultContendedFloorRows); another one runs as given.
+    // than the plan holds fails the bootstrap.
     NativeLoopConfig nativeLoop;
 };
 
@@ -149,7 +147,8 @@ public:
     // kvPool's runway (model::ExecutionLimits::warmupKvPages) and holds its
     // pages while it runs (KvPool::RunwayHold): a prefill of the most rows,
     // one of each of `prefillRowClasses` (ops::ExecutionPlans), each decode
-    // width that fits and a state restore, which `memoryReporter` audits;
+    // width that fits and the state restore where it fits
+    // (EngineMemoryPlan::warmup), which `memoryReporter` audits;
     // then, where given, `setUp` with the first's GPU milliseconds, a prefill
     // of the rows it returns where memory allows, and the audit again.
     // `progress` takes the steps done of all (protocol::WarmingEvent) as it

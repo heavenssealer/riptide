@@ -3,7 +3,6 @@
 #include "metal/kernels/common/attention_store.h"
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/kv_paging.h"
-#include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/sparse_attention_sgf.h"
 #include <metal_stdlib>
 
@@ -926,52 +925,50 @@ SGF_SHIFT_KERNEL(sgf_shift_bf16_kv4_dm, 4, 256, 32, bfloat, false)
       device bfloat *queries [[buffer(0)]],                                                              \
       device float *partials [[buffer(1)]],                                                              \
       device float *statistics [[buffer(2)]],                                                            \
-      device const SplashKvPage *page_table0 [[buffer(3)]],                                              \
-      device const SplashKvPage *page_table1 [[buffer(4)]],                                              \
-      device const SplashKvPage *page_table2 [[buffer(5)]],                                              \
-      device const SplashKvPage *page_table3 [[buffer(6)]],                                              \
-      device const SplashKvPage *page_table4 [[buffer(7)]],                                              \
-      device const SplashKvPage *page_table5 [[buffer(8)]],                                              \
-      device const SplashKvPage *page_table6 [[buffer(9)]],                                              \
-      device const SplashKvPage *page_table7 [[buffer(10)]],                                             \
-      device const SplashTreeRow *tree [[buffer(11)]],                                                   \
-      device const SplashLaneRows *layout [[buffer(12)]],                                                \
-      device const uint *lists [[buffer(13)]],                                                           \
-      device const uint *counts [[buffer(14)]],                                                          \
-      device const uint *row_masks [[buffer(15)]],                                                       \
-      device const float *well_bias [[buffer(16)]],                                                      \
-      constant SplashSgfAttentionParams &sgf_params [[buffer(17)]],                                      \
+      device const SplashTreeRow *tree [[buffer(3)]],                                                    \
+      device const SplashLaneRows *layout [[buffer(4)]],                                                 \
+      device const uint *lists [[buffer(5)]],                                                            \
+      device const uint *counts [[buffer(6)]],                                                           \
+      device const uint *row_masks [[buffer(7)]],                                                        \
+      device const float *well_bias [[buffer(8)]],                                                       \
+      constant SplashSgfAttentionParams &sgf_params [[buffer(9)]],                                       \
+      constant ulong *page_tables [[buffer(10)]],                                                        \
       uint3 group [[threadgroup_position_in_grid]],                                                      \
       uint sg [[simdgroup_index_in_threadgroup]],                                                        \
       uint simd_lane [[thread_index_in_simdgroup]]) {                                                    \
     constant SplashAttentionParams &params = sgf_params.base;                                            \
+    constexpr uint Parts = SPLASH_SPARSE_PARTS;                                                          \
+    constexpr uint Rows = SPLASH_ATTENTION_LIST_ROWS;                                                    \
     threadgroup q8sgf::SparseScratch<CacheElement> scratch;                                              \
     const uint s = splash_attention_sequence_of_tile(params, group.y);                                   \
     constant SplashAttentionSequence &sequence = params.sequence[s];                                     \
     const SplashAttentionRows rows = splash_attention_rows(layout, params, s);                           \
-    const uint kv_head = group.x % Heads, split = group.x / Heads;                                       \
+    const uint kv_head = group.x % Heads, split = group.x / Heads / Parts;                               \
+    const uint first_row = group.x / Heads % Parts * Rows;                                               \
     const uint tile_index = group.y - sequence.first_tile;                                               \
     const SplashAttentionTile tile =                                                                     \
         splash_attention_tile<Heads, Group, SPLASH_KV_HEAD_DIMENSION>(params, sequence, rows, kv_head,   \
                                                                       tile_index);                       \
-    if (!tile.active || split >= tile.splits) return;                                                    \
+    if (!tile.active || split >= tile.splits || first_row >= tile.active_rows) return;                   \
+    const uint first_position = tile.first_position + first_row;                                         \
+    const uint part_rows = min(Rows, tile.active_rows - first_row);                                      \
+    const uint list_index = sequence.block_list + tile_index * Parts + first_row / Rows;                  \
     const uint list_count = sequence.block_stride                                                        \
-                                ? min(counts[sequence.block_list + tile_index], sequence.block_stride)   \
-                                : splash_sparse_history_blocks(tile.first_position, tile.active_rows);   \
+                                ? min(counts[list_index], sequence.block_stride)                         \
+                                : splash_sparse_history_blocks(first_position, part_rows);               \
     device const uint *list_entries =                                                                    \
-        sequence.block_stride ? (lists + ulong(sequence.block_list + tile_index) * sequence.block_stride)\
+        sequence.block_stride ? (lists + ulong(list_index) * sequence.block_stride)                      \
                               : nullptr;                                                                 \
-    q8sgf::sparse_tile<Heads, Group, CacheElement, false, true>(                                         \
-        queries + tile.offset,                                                                           \
-        SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2, page_table3, page_table4,          \
-                            page_table5, page_table6, page_table7),                                      \
-        params.kv, kv_head, tile.first_position, tile.active_rows, list_entries, list_count, nullptr,    \
+    q8sgf::sparse_tile<Heads, Group, CacheElement, false, true, Rows>(                                   \
+        queries + tile.offset + ulong(first_row) * Group * SPLASH_KV_HEAD_DIMENSION,                     \
+        splash_attention_page_table(page_tables, params, s),                                             \
+        params.kv, kv_head, first_position, part_rows, list_entries, list_count, nullptr,                \
         nullptr, tile.splits, split, partials, statistics, tile.first_slot + split, scratch,             \
-        splash_attention_tree(params, sequence, rows, tree, tile.first_position),                        \
+        splash_attention_tree(params, sequence, rows, tree, first_position),                             \
         params.trees && list_entries                                                                     \
-            ? row_masks + rows.first + (tile.first_position - sequence.committed_tokens)                 \
+            ? row_masks + rows.first + (first_position - sequence.committed_tokens)                      \
             : nullptr,                                                                                   \
-        sg, simd_lane, well_bias, sgf_params.bias_stride);                                               \
+        sg, simd_lane, well_bias, sgf_params.bias_stride, first_row);                                    \
   }
 
 SGF_WELLBIAS_SPARSE_SPLIT(attention_q8_sparse_sgf_wellbias_kv2_g8_vt, 2, 8, int8_t)

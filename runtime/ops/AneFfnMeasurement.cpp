@@ -76,8 +76,7 @@ double Measurement::layer(std::span<const SwiGluProjections> layers, uint32_t co
     if (split) {
       static_cast<void>(split->commit(graph, {}).wait());
       if (!split->completed())
-        throw std::runtime_error("ANE FFN split of " + std::to_string(rows) + " rows failed (" + split->reason() +
-                                 ")");
+        throw ane::Refused("ANE FFN split of " + std::to_string(rows) + " rows failed (" + split->reason() + ")");
     } else {
       static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
     }
@@ -137,7 +136,8 @@ Readers Measurement::readers(std::span<const SwiGluProjections> layers, std::uni
 Timings Measurement::time() {
   const std::vector<SwiGluProjections> layers = sampled();
   std::unique_ptr<AneFfn> split;
-  return ane_ffn::time(AneFfn::units(layers_), AneFfn::kMaximumRows, readers(layers, split));
+  const uint32_t units = AneFfn::units(layers_);
+  return ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split), AneFfn::limitedUnits(units));
 }
 
 Timing Measurement::time(uint32_t aneUnits) {
@@ -159,7 +159,8 @@ Timing Measurement::time(uint32_t aneUnits) {
 // of 544 to 640 rows 5-12% slower on the GPU alone.
 ChunkTimings Measurement::chunks(AneFfn::Shares shares) {
   const std::vector<SwiGluProjections> layers = sampled();
-  const std::array<std::vector<uint32_t>, 2> functionRows = AneFfn::programRows(shares, linear_.calibration().simdgroupMma);
+  const std::array<std::vector<uint32_t>, 2> functionRows =
+      AneFfn::programRows(shares, linear_.calibration().simdgroupMma);
   const std::vector<uint32_t> &rows = functionRows[static_cast<size_t>(AneFfn::Steps::One)];
   if (rows.empty()) throw std::invalid_argument("ANE FFN chunks timed of a split without one step's share");
   AneFfn split(backend_, linear_, layers, shares, interrupted_, functionRows);

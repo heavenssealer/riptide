@@ -58,8 +58,18 @@ struct NativeArguments final {
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;
-  double decodeShare = EngineConfig{}.decodeShare;
+  double decodeShare = SchedulerConfig{}.decodeShare;
+  // --decode-gap MS: G (SchedulerConfig::decodeGapMilliseconds), whole
+  // milliseconds up to the loop-stall budget (supervision::kLoopStall).
+  double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
+  // --gpu-share PERCENT: the share of the time the engine keeps the GPU at
+  // work from Ready on (NativeLoopConfig::gpuSharePercent).
+  uint32_t gpuSharePercent = 100;
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
+  // --max-video-bytes BYTES: the RGB bytes of the largest video a request
+  // carries, its server's video format's most, which a tower that takes
+  // video stages beside its images (pixelStagingFor); 0 without one.
+  uint64_t maxVideoBytes = 0;
   // --idle-release SECONDS|off, infinite for off.
   double idleReleaseSeconds = RuntimeResourcesConfig{}.idleReleaseSeconds;
   // --idle-sleep prevent|allow: whether the engine keeps the Mac from sleeping
@@ -69,21 +79,6 @@ struct NativeArguments final {
   // Neural Engine when that is faster (splash serve --disable-ane turns it
   // off).
   bool neuralEngine = true;
-  // --ane-ffn-share SHARE and --ane-ffn-minimum-rows ROWS: the split's share
-  // and least chunk rows as given, none to calibrate them
-  // (AneFfnSetting::fromGiven); neither with --ane off.
-  std::optional<double> aneFfnShare;
-  std::optional<uint32_t> aneFfnMinimumRows;
-  // --prefill-mode bounded|full and --prefill-bound-ms: the isolated prefill
-  // command bound (Scheduler.hpp), infinite for full.
-  double prefillCommandMilliseconds = kDefaultPrefillCommandMilliseconds;
-  // --prefill-bound-scope buffer|command: whether that bound holds each
-  // command buffer or the whole command (EngineConfig::prefillBoundPerBuffer).
-  bool prefillBoundPerBuffer = EngineConfig{}.prefillBoundPerBuffer;
-  // --contended-prefill-rows ROWS: the rows below which a contended prefill
-  // command never shrinks (EngineConfig::contendedPrefillRows). Zero for the
-  // GPU family's default (defaultContendedFloorRows).
-  uint32_t contendedPrefillRows = 0;
   // --ane-calibration again: the split's start calibrates again instead of
   // taking this Mac's record (splash serve --recalibrate-ane,
   // AneFfnSetting::recalibrate).
@@ -96,6 +91,8 @@ struct NativeArguments final {
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
   StreamedSetting pleMemory;
   StreamedSetting expertMemory;
+  // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).
+  model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
   // block cache; none, auto, its floor (RuntimeResourcesConfig::sparseKvMemory).
   std::optional<uint64_t> sparseKvMemory;

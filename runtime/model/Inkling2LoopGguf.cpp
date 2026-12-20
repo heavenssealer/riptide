@@ -80,10 +80,7 @@ gguf::Section messageQueries(const Inkling2LoopLayout &layout, const GgufLayout 
 // loop (its start, end, passes, gate rank, and the same passes for every
 // token: loop.varying false), the softcaps, the experts and their routing's
 // scale (expert_weights_scale), and the experts' width, which it also
-// writes as feed_forward_length (every FFN is a MoE); other converters of
-// its layout leave that redundant key out, so the experts' width is
-// required and feed_forward_length held to it only where it is written.
-// It writes no shared
+// writes as feed_forward_length (every FFN is a MoE). It writes no shared
 // expert's keys and no gating function. Unsloth's layout states the same
 // under its own architecture but its layer count and arrays per application
 // and its loop's keys (GgufLayout). Every mismatch is named at once.
@@ -113,7 +110,7 @@ void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, con
                           "attention.value_length_swa"})
     check.expect(key, layout.attentionHeadDimension);
   check.expect("rope.dimension_count", 0);
-  check.expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+  check.expectFloat("attention.layer_norm_rms_epsilon", layout.rmsEpsilon);
   check.expect("attention.sliding_window", layout.slidingWindow);
   check.expectArray("attention.sliding_window_pattern", perLayer(slides));
   check.expect("attention.relative_length", layout.relativeRank);
@@ -135,8 +132,7 @@ void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, con
   check.expect("expert_count", layout.experts);
   check.expect("expert_used_count", layout.expertsPerToken);
   check.expect("expert_feed_forward_length", layout.expertIntermediateSize);
-  if (gguf.perApplication) check.expect("feed_forward_length", layout.expertIntermediateSize);
-  else check.expectIfPresent("feed_forward_length", layout.expertIntermediateSize);
+  check.expect("feed_forward_length", layout.expertIntermediateSize);
   check.expectFloat("expert_weights_scale", layout.expertRoutedScale);
   check.finish();
 }
@@ -164,7 +160,7 @@ void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, con
 // Whether a loop layer's call of message gates, its q, k and v gates or its
 // FFN gate (kInkling2LoopGateCalls), mixes formats as its image would store
 // them, BF16 as stored and F32 holding BF16's values as BF16
-// (gguf::floatKernelType), any other as F32: the fused kernels take a call's
+// (gguf::floatKernelType), any other as F32: the gates' kernels take a call's
 // gates in one format, so such a call's gates load as F32, its BF16 ones
 // widened exactly (some quantized GGUFs keep BF16 gates beside Q8_0 ones).
 bool mixedCall(const GgufFile &file, const std::string &layer, const GgufLayout &gguf, Inkling2LoopGateCall call,

@@ -20,7 +20,7 @@
 constant constexpr uint SplashAttentionTable16 = 1;
 constant constexpr uint SplashAttentionTable16F = 2;
 
-template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, uint Table>
+template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, uint Table, bool GatesAfterQueries = false>
 inline void splash_attention_output_row(bfloat value, device const bfloat *packed_qkv, device bfloat *hidden,
                                         device bfloat *table, device float *sums, ulong packed, ulong output,
                                         uint query_head, uint dimension, bool writes, threadgroup bfloat *pairs) {
@@ -30,7 +30,10 @@ inline void splash_attention_output_row(bfloat value, device const bfloat *packe
   if constexpr (Gated) {
     constexpr uint PackedStride = QHeads * 2 * HeadDim + 2 * KHeads * HeadDim;
     if (writes) {
-      const float gate = float(packed_qkv[packed * PackedStride + query_head * 2 * HeadDim + HeadDim + dimension]);
+      const float gate =
+          GatesAfterQueries
+              ? float(packed_qkv[packed * PackedStride + (QHeads + query_head) * HeadDim + dimension])
+              : float(packed_qkv[packed * PackedStride + query_head * 2 * HeadDim + HeadDim + dimension]);
       element = bfloat(float(value) * splash_sigmoid(gate));
     }
   }

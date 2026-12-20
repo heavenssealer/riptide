@@ -158,6 +158,19 @@ inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar
 // accumulate in run-time format `fmt` (uniform per threadgroup), one of the three of `among`, after every thread of
 // the threadgroup fills its pair table. A pipeline holds only the paths of `among` where they are function constants
 // (quant_format_switch_among).
+template <class Body>
+inline void quant_format_switch_among(uint fmt, uint3 among, Body body) {
+  if (among.z != among.y && fmt == among.z) {
+    quant_format_switch(among.z, body);
+    return;
+  }
+  if (among.y != among.x && fmt == among.y) {
+    quant_format_switch(among.y, body);
+    return;
+  }
+  quant_format_switch(among.x, body);
+}
+
 template <uint FM>
 inline void accumulate_any(uint fmt, uint3 among, device const bfloat *x, device uchar *w0, device uchar *w1,
                            device uchar *meta, uint input_size, uint origin, threadgroup half *stage,

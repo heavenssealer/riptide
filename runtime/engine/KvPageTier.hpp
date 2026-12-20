@@ -84,9 +84,8 @@ public:
     std::array<Presence, kv::kComponents> presences{};
   };
   // Writes in flight at once, by default, and restores at most; the readers
-  // whole restores take at once (16 threads saturate Apple Silicon NVMe QD and
-  // reuse batch-scoped aligned read buffers without per-page mmap churn; 32768
-  // restores cover up to 1M tokens in a single SsdReaders batch).
+  // whole restores take at once (four threads read 460 KiB pieces at
+  // 8.1 GB/s, model::SsdReaders).
   static constexpr uint32_t kWrites = 64;
   static constexpr uint32_t kRestores = 32768;
   static constexpr unsigned kWholeRestoreReaders = 16;
@@ -463,16 +462,6 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
 }
 
 template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore, ReadBufferPool *pool) const {
-  // The extents of the pages a restore fills stay while it is in flight,
-  // and their memory is found beside the engine thread's changes to other
-  // extents. A window part's read also finds the spans of its block's base
-  // page, which it leaves, and that page's extent may go meanwhile: the
-  // pages find them under the lock their extents' changes take
-  // (kv::PageStorage::blockSpans), and the read fails if it went.
-  // An index, a few KiB that a restored spilled chain reads by the
-  // thousand, goes through the reader's own buffer; a whole part borrows a
-  // batch-scoped aligned buffer (freed when the restore batch finishes) so
-  // large restores avoid per-page mmap/munmap churn without retaining idle RAM.
   const bool index = restore.form == kv::PageForm::Index;
   struct BufferGuard final {
     ReadBufferPool *pool = nullptr;

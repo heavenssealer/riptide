@@ -123,27 +123,6 @@ class KernelIdentityTests(unittest.TestCase):
         status, lines = self.run_main(baseline, retyped)
         self.assertEqual((status, lines[0]), (1, "different: moe_expert"))
 
-    def test_numbered_classes_are_compared_in_order(self):
-        # Two instances of a class template, which LLVM numbers for every
-        # instance compiled before, so another kernel compiled first renumbers
-        # them.
-        module = (
-            'source_filename = "gguf_decode"\n\n'
-            '%"struct.gguf_sg::CoefSource{0}" = type {{ <4 x i32>, {2} }}\n'
-            "%struct.Coef{1} = type {{ float }}\n\n"
-            'define void @gguf_decode(%"struct.gguf_sg::CoefSource{0}"* %0, '
-            "%struct.Coef{1}* %1) {{\n"
-            "  ret void\n}}\n"
-        )
-        baseline = {"gguf_decode": module.format(".245", ".3", "i32")}
-        renamed = {"gguf_decode": module.format(".99", ".12", "i32")}
-        status, lines = self.run_main(baseline, renamed)
-        self.assertEqual((status, lines[0]), (0, "identical: gguf_decode"))
-        # Another member is another function.
-        retyped = {"gguf_decode": module.format(".99", ".12", "i16")}
-        status, lines = self.run_main(baseline, retyped)
-        self.assertEqual((status, lines[0]), (1, "different: gguf_decode"))
-
     def test_struct_names_are_compared_in_order(self):
         # A kernel's parameter struct and a quoted one, which the library's
         # linker names after the first module's struct of the same layout: a
@@ -176,6 +155,27 @@ class KernelIdentityTests(unittest.TestCase):
         }
         status, lines = self.run_main(baseline, relaid)
         self.assertEqual((status, lines[0]), (1, "different: gguf_decode"))
+
+    def test_class_and_union_names_are_compared_in_order(self):
+        # A library class and an anonymous union, which the library's linker
+        # numbers across the library: a change anywhere renumbers them in a
+        # kernel it did not touch.
+        module = (
+            'source_filename = "relative_attention"\n\n'
+            '%"class.metal::cooperative_tensor{0}" = type {{ [{2} x float] }}\n'
+            "%union.anon{1} = type {{ i32 }}\n\n"
+            "define void @relative_attention("
+            '%"class.metal::cooperative_tensor{0}"* %0, %union.anon{1}* %1) {{\n'
+            "  ret void\n}}\n"
+        )
+        baseline = {"relative_attention": module.format("", ".80", 8)}
+        renamed = {"relative_attention": module.format(".84", ".96", 8)}
+        status, lines = self.run_main(baseline, renamed)
+        self.assertEqual((status, lines[0]), (0, "identical: relative_attention"))
+        # Another layout is another function.
+        relaid = {"relative_attention": module.format("", ".80", 16)}
+        status, lines = self.run_main(baseline, relaid)
+        self.assertEqual((status, lines[0]), (1, "different: relative_attention"))
 
     def test_by_default_kernels_named_for_other_paths_are_left_out(self):
         baseline = {

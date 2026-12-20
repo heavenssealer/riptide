@@ -26,23 +26,25 @@ struct DenseAttentionTensors final {
 
 class DenseAttention final {
 public:
+  DenseAttention() noexcept = default;
   explicit DenseAttention(const DeviceCapabilities &device) noexcept;
   // The rows of queries a dispatch reads, rounded to the device's tile.
   [[nodiscard]] uint32_t paddedQueries(uint32_t rows) const noexcept;
+  [[nodiscard]] static uint32_t paddedQueries(uint32_t rows, bool mma) noexcept;
   // The rows of keys and values it reads: whole tiles of 128, finite past
   // the rows.
   [[nodiscard]] static uint32_t paddedKeys(uint32_t rows) noexcept;
   // softmax(q k^T scale) v of `rows` rows of `heads` heads of `dimensions`,
   // every row over all `rows` keys, written for the rows alone. The kernel
-  // takes heads of 72 or 64, Qwen3.5's and Inkling 2's vision towers'.
-  // Throws unless every tensor holds what the kernel reaches. Apple7/8
-  // reads keys and values 16 bytes at a time and requires their view offsets
-  // to be multiples of 16 bytes and strides to be multiples of eight elements.
+  // takes heads of 72, 64 or 96, Qwen3.5's, Inkling 2's and Muse Glimmer
+  // 1.5's vision towers'.
   void add(metal::CommandGraph &graph, const DenseAttentionTensors &tensors, uint32_t heads,
-                  uint32_t dimensions, uint32_t rows, float scale) const;
+           uint32_t dimensions, uint32_t rows, float scale) const;
+  static void add(metal::CommandGraph &graph, const DenseAttentionTensors &tensors, uint32_t heads,
+                  uint32_t dimensions, uint32_t rows, float scale, bool mma);
 
 private:
-  bool mma_;
+  bool mma_ = false;
 };
 
 } // namespace splash::ops

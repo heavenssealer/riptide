@@ -133,8 +133,7 @@ void VerifyBudget::observe(std::span<const Lane> lanes) {
       }
     }
   }
-  const uint64_t cycle = ++cycles_;
-  if (cycle == 8 || cycle == 24 || cycle % kRefitCycles == 0)
+  if (++cycles_ % kRefitCycles == 0)
     for (const bool samples : {false, true})
       if (!labels_[samples].empty())
         acceptance_[samples] = fit(labels(samples), acceptance_[samples]);

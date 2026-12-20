@@ -96,24 +96,13 @@ struct ExpertSlotGroup final {
 }
 
 // Apple7/8's layout of a floor of `kept` of a streamed size's `slots` slots
-// in chunks of about `floorChunkBytes` (ExpertStoreOptions::floorChunkBytes):
-// the elastic chunks after the floor chunk take about `elasticSlots` slots,
-// or more where they would take more than MOE_EXPERT_MAX_CHUNKS - 2 of them,
-// and the floor ends where a chunk ends, so a floor below the slots leaves
-// its elastic chunks to give back: the floor chunk holds the part of the
-// floor those chunks leave, at most about `floorChunkBytes` unless the
-// elastic chunks are larger, and a floor of every slot starts with a floor
-// chunk of about `floorChunkBytes`. No chunks (chunks == 0) where the floor
-// fits that cap, or where these chunks would not fit MOE_EXPERT_MAX_CHUNKS
-// buffers of `largestSlots` slots: the size then takes the uncapped layout.
+// in chunks of about `floorChunkBytes` (ExpertStoreOptions::floorChunkBytes).
 [[nodiscard]] inline ExpertChunkLayout cappedFloorLayout(const ExpertSlotGroup &group, uint64_t slots, uint64_t kept,
                                                          uint64_t largestSlots, uint64_t elasticSlots,
                                                          uint64_t floorChunkBytes) noexcept {
   const uint64_t cap = std::min(std::max(floorChunkBytes / group.bytes * group.slots, group.slots), largestSlots);
   if (!cap || kept <= cap) return {};
   const auto alignUp = [&](uint64_t value) { return (value + group.slots - 1) / group.slots * group.slots; };
-  // A floor below the slots ending at a chunk's end may take one chunk more
-  // than a floor chunk of `cap` slots would.
   const bool whole = kept == slots;
   const uint64_t elasticChunks = MOE_EXPERT_MAX_CHUNKS - (whole ? 1 : 2);
   const uint64_t fewest = alignUp((slots - cap + elasticChunks - 1) / elasticChunks);
@@ -145,11 +134,9 @@ struct ExpertSlotGroup final {
 // An elastic chunk holds a multiple of those slots of about `elasticBytes`
 // (kExpertElasticChunkBytes), or more where the slots above the floor would
 // take more than MOE_EXPERT_MAX_CHUNKS - 1 of them, at most what a buffer of
-// `largest` bytes holds, and at most the slots above the floor chunk. A
-// nonzero `floorChunkBytes` lays a floor above it out in smaller chunks
-// (detail::cappedFloorLayout; Apple7/8: ExpertStoreOptions::floorChunkBytes)
-// where they fit. Throws std::invalid_argument when chunks of at most
-// `largest` bytes would take more than MOE_EXPERT_MAX_CHUNKS of them.
+// `largest` bytes holds, and at most the slots above the floor chunk. Throws
+// std::invalid_argument when chunks of at most `largest` bytes would take
+// more than MOE_EXPERT_MAX_CHUNKS of them.
 [[nodiscard]] inline ExpertChunkLayout streamedExpertChunkLayout(const ExpertSlotPlanes &planes, uint32_t slots,
                                                                  uint32_t floor, uint32_t minimum,
                                                                  uint64_t largest, uint64_t elasticBytes,

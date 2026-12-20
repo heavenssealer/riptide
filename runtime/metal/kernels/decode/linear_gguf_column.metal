@@ -107,6 +107,54 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   }
 }
 
+// Fused hyper-connection up projection + stream average (LinearEpilogue::HyperMix):
+// all GGUF_COLUMN_SPLITS simdgroups walk K in parallel (matching gguf_column_a
+// bit for bit) for each stream s = 0..3 over the tile's 32 output columns,
+// accumulating normalized * sigmoid(bf16(gate)) into registers and writing the
+// stream mean directly to `output` with zero gate DRAM traffic.
+inline void project_hyper_mix(device const bfloat *input, Planes planes, device const bfloat *normalized,
+                              device bfloat *output, const GgufColumnParams p, uint tile, uint sg, uint lane,
+                              threadgroup Shared<false> &shared) {
+  constexpr ushort Rows = GGUF_COLUMN_ROWS;
+  const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
+  const uint first = sg * groups / GGUF_COLUMN_SPLITS, last = (sg + 1) * groups / GGUF_COLUMN_SPLITS;
+  const uint hidden = p.out_stride / HYPER_CONNECTION_MAXIMUM_STREAMS;
+  const uint out_col = tile * GGUF_COLUMN_COLUMNS + lane;
+  float mix_sum[Rows];
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) mix_sum[r] = 0.0f;
+  fused_formats()(p.format, [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
+    for (uint stream = 0; stream < HYPER_CONNECTION_MAXIMUM_STREAMS; ++stream) {
+      const uint column = stream * hidden + out_col;
+      float sums[Rows];
+      column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared.table,
+                          sums);
+      if (stream > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (ushort r = 0; r < Rows; ++r) shared.parts[sg][0][r][lane] = sums[r];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!sg) {
+#pragma unroll
+        for (ushort r = 0; r < Rows; ++r) {
+          if (r >= p.rows) break;
+          float total = 0.0f;
+          for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][0][r][lane];
+          const ulong norm_at = ulong(r) * p.out_stride + column;
+          mix_sum[r] = hyper_mix_accum(mix_sum[r], float(normalized[norm_at]), float(bfloat(total)));
+        }
+      }
+    }
+  });
+  if (sg) return;
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) {
+    if (r >= p.rows) break;
+    output[ulong(r) * hidden + out_col] = hyper_mix_finish(mix_sum[r]);
+  }
+}
+
 } // namespace gguf_column
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions), GGUF_COLUMN_THREADS threads. Bindings: input, the
@@ -145,6 +193,14 @@ kernel void gguf_column_r(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
   gguf_column::project<EpResidual, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, residual, output, partials,
                                                   counters, p, group.x, group.y, sg, lane, shared);
 }
+kernel void gguf_column_u(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
+                          device const bfloat *normalized [[buffer(5)]], GGUF_COLUMN_SPLIT_ARGS(6),
+                          constant GgufColumnParams &p [[buffer(8)]], GGUF_COLUMN_THREAD_ARGS) {
+  (void)partials;
+  (void)counters;
+  threadgroup gguf_column::Shared<false> shared;
+  gguf_column::project_hyper_mix(input, {w0, w1, meta}, normalized, output, p, group.x, sg, lane, shared);
+}
 // A fused projection's segments in one dispatch (kernels/common/gguf_segments.h), as gguf_decode_fused_m<rows> runs
 // them on the staged tile: the threadgroup's columns pick their segment, whose planes and format they decode as the
 // segment's own dispatch does, bit for bit. Grid (the segments' columns / GGUF_COLUMN_COLUMNS, K partitions).
@@ -157,6 +213,240 @@ kernel void gguf_column_fused(device const bfloat *input [[buffer(0)]], GGUF_SEG
   const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};
   gguf_column::project<EpNone, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,
                                               counters, segment, local, group.y, sg, lane, shared);
+}
+// Apple7/8 factored subnormal Q4_K column kernels: zero codebook TGEM, zero half4[8] staging array,
+// 1 scale + 1 min multiply per 32 weights (vs 32), 4-way parallel FP32 accumulators (breaking the
+// 32-deep serial dependency chain), and single-pass interleaved Gate+Up reading activations once.
+namespace gguf_column {
+
+template <bool GateUp> struct Q4kShared {
+  float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][GGUF_COLUMN_ROWS][32];
+};
+
+template <ushort Rows>
+inline void q4k_column_dot(device const bfloat *input, uint rows, uint input_size,
+                           device uchar *w0, device uchar *meta, uint column,
+                           uint g_begin, uint g_end, thread float (&sums)[Rows]) {
+  constexpr float kSubScale = 16777216.0f;
+  const uint groups = input_size / 32, units = groups / 8;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * FmtQ4K::P0;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * FmtQ4K::MetaBytes;
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
+  if (g_begin >= g_end) return;
+  FmtQ4K::Payload w = FmtQ4K::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+  FmtQ4K::Meta m = FmtQ4K::loadMeta(tmeta + ulong(g_begin / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+  for (uint g = g_begin; g < g_end; ++g) {
+    const FmtQ4K::Payload cur = w;
+    const QuantCoef k = FmtQ4K::coef(m, ushort(g & 7u));
+    const float sc = k.s.x * kSubScale;
+    const float mn = k.m.x;
+    if (g + 1 < g_end) {
+      w = FmtQ4K::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      if (((g + 1) & 7u) == 0u)
+        m = FmtQ4K::loadMeta(tmeta + ulong((g + 1) / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+    }
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) {
+      if (r >= rows) break;
+      device const uint2 *xr = reinterpret_cast<device const uint2 *>(input + ulong(r) * input_size + g * 32);
+      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, xsum = 0.0f;
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        const uint2 lo_raw = xr[c], hi_raw = xr[4 + c];
+        const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
+        const float2 x1_r = float2(as_type<bfloat2>(lo_raw.y));
+        const float2 x2 = float2(as_type<bfloat2>(hi_raw.x));
+        const float2 x3_r = float2(as_type<bfloat2>(hi_raw.y));
+        xsum += (x0.x + x0.y) + (x1_r.x + x1_r.y) + (x2.x + x2.y) + (x3_r.x + x3_r.y);
+        const float2 x1 = x1_r * 0.0625f, x3 = x3_r * 0.0625f;
+        const uint q = cur.a[c], qh = q >> 8;
+        const float2 w0v = float2(as_type<half2>(q & 0x000F000Fu));
+        const float2 w1v = float2(as_type<half2>(q & 0x00F000F0u));
+        const float2 w2v = float2(as_type<half2>(qh & 0x000F000Fu));
+        const float2 w3v = float2(as_type<half2>(qh & 0x00F000F0u));
+        s0 += w0v.x * x0.x + w0v.y * x0.y;
+        s1 += w1v.x * x1.x + w1v.y * x1.y;
+        s2 += w2v.x * x2.x + w2v.y * x2.y;
+        s3 += w3v.x * x3.x + w3v.y * x3.y;
+      }
+      sums[r] += sc * ((s0 + s1) + (s2 + s3)) + mn * xsum;
+    }
+  }
+}
+
+template <ushort Rows>
+inline void q4k_column_dot_pair(device const bfloat *input, uint rows, uint input_size,
+                                device uchar *g0, device uchar *gmeta,
+                                device uchar *u0, device uchar *umeta, uint column,
+                                uint g_begin, uint g_end,
+                                thread float (&gsums)[Rows], thread float (&usums)[Rows]) {
+  constexpr float kSubScale = 16777216.0f;
+  const uint groups = input_size / 32, units = groups / 8;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  const ulong meta_at = ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row;
+  device uchar *tg0 = g0 + at * FmtQ4K::P0, *tgm = gmeta + meta_at * FmtQ4K::MetaBytes;
+  device uchar *tu0 = u0 + at * FmtQ4K::P0, *tum = umeta + meta_at * FmtQ4K::MetaBytes;
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) gsums[r] = usums[r] = 0.0f;
+  if (g_begin >= g_end) return;
+  FmtQ4K::Payload wg = FmtQ4K::load(tg0 + ulong(g_begin) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+  FmtQ4K::Payload wu = FmtQ4K::load(tu0 + ulong(g_begin) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+  FmtQ4K::Meta mg = FmtQ4K::loadMeta(tgm + ulong(g_begin / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+  FmtQ4K::Meta mu = FmtQ4K::loadMeta(tum + ulong(g_begin / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+  for (uint g = g_begin; g < g_end; ++g) {
+    const FmtQ4K::Payload cg = wg, cu = wu;
+    const QuantCoef kg = FmtQ4K::coef(mg, ushort(g & 7u));
+    const QuantCoef ku = FmtQ4K::coef(mu, ushort(g & 7u));
+    const float scg = kg.s.x * kSubScale, mng = kg.m.x;
+    const float scu = ku.s.x * kSubScale, mnu = ku.m.x;
+    if (g + 1 < g_end) {
+      wg = FmtQ4K::load(tg0 + ulong(g + 1) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      wu = FmtQ4K::load(tu0 + ulong(g + 1) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      if (((g + 1) & 7u) == 0u) {
+        mg = FmtQ4K::loadMeta(tgm + ulong((g + 1) / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+        mu = FmtQ4K::loadMeta(tum + ulong((g + 1) / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+      }
+    }
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) {
+      if (r >= rows) break;
+      device const uint2 *xr = reinterpret_cast<device const uint2 *>(input + ulong(r) * input_size + g * 32);
+      float g0s = 0.0f, g1s = 0.0f, u0s = 0.0f, u1s = 0.0f, xsum = 0.0f;
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        const uint2 lo_raw = xr[c], hi_raw = xr[4 + c];
+        const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
+        const float2 x1_r = float2(as_type<bfloat2>(lo_raw.y));
+        const float2 x2 = float2(as_type<bfloat2>(hi_raw.x));
+        const float2 x3_r = float2(as_type<bfloat2>(hi_raw.y));
+        xsum += (x0.x + x0.y) + (x1_r.x + x1_r.y) + (x2.x + x2.y) + (x3_r.x + x3_r.y);
+        const float2 x1 = x1_r * 0.0625f, x3 = x3_r * 0.0625f;
+        const uint qa = cg.a[c], qah = qa >> 8;
+        const float2 a0 = float2(as_type<half2>(qa & 0x000F000Fu));
+        const float2 a1 = float2(as_type<half2>(qa & 0x00F000F0u));
+        const float2 a2 = float2(as_type<half2>(qah & 0x000F000Fu));
+        const float2 a3 = float2(as_type<half2>(qah & 0x00F000F0u));
+        g0s += a0.x * x0.x + a0.y * x0.y + a1.x * x1.x + a1.y * x1.y;
+        g1s += a2.x * x2.x + a2.y * x2.y + a3.x * x3.x + a3.y * x3.y;
+        const uint qb = cu.a[c], qbh = qb >> 8;
+        const float2 b0 = float2(as_type<half2>(qb & 0x000F000Fu));
+        const float2 b1 = float2(as_type<half2>(qb & 0x00F000F0u));
+        const float2 b2 = float2(as_type<half2>(qbh & 0x000F000Fu));
+        const float2 b3 = float2(as_type<half2>(qbh & 0x00F000F0u));
+        u0s += b0.x * x0.x + b0.y * x0.y + b1.x * x1.x + b1.y * x1.y;
+        u1s += b2.x * x2.x + b2.y * x2.y + b3.x * x3.x + b3.y * x3.y;
+      }
+      gsums[r] += scg * (g0s + g1s) + mng * xsum;
+      usums[r] += scu * (u0s + u1s) + mnu * xsum;
+    }
+  }
+}
+
+template <bool GateUp, class Out>
+inline void project_q4k(device const bfloat *input, Planes planes, Planes up,
+                        device Out *output, device coherent(device) float *partials,
+                        device atomic_uint *counters, const GgufColumnParams p,
+                        uint tile, uint split, uint sg, uint lane,
+                        threadgroup Q4kShared<GateUp> &shared) {
+  constexpr ushort Rows = GGUF_COLUMN_ROWS, Tensors = GateUp ? 2 : 1;
+  const uint K = p.input_size, groups = K / 32;
+  const uint begin = split * groups / p.splits, end = (split + 1) * groups / p.splits;
+  const uint first = begin + sg * (end - begin) / GGUF_COLUMN_SPLITS,
+             last = begin + (sg + 1) * (end - begin) / GGUF_COLUMN_SPLITS;
+  const uint column = tile * GGUF_COLUMN_COLUMNS + lane;
+  float sums[Tensors][Rows];
+  if constexpr (GateUp) {
+    q4k_column_dot_pair<Rows>(input, p.rows, K, planes.w0, planes.meta, up.w0, up.meta, column, first, last,
+                              sums[0], sums[1]);
+  } else {
+    q4k_column_dot<Rows>(input, p.rows, K, planes.w0, planes.meta, column, first, last, sums[0]);
+  }
+#pragma unroll
+  for (ushort t = 0; t < Tensors; ++t)
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) shared.parts[sg][t][r][lane] = sums[t][r];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg) return;
+#pragma unroll
+  for (ushort t = 0; t < Tensors; ++t)
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) {
+      if (r >= p.rows) break;
+      float total = 0.0f;
+      for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][t][r][lane];
+      sums[t][r] = total;
+    }
+  const uint destination = p.out_offset + column;
+  if (p.splits > 1) {
+    const uint width = Tensors * p.out_stride;
+    const auto at = [&](uint s, uint t, uint r) {
+      return (ulong(s) * p.rows + r) * width + t * p.out_stride + destination;
+    };
+#pragma unroll
+    for (ushort t = 0; t < Tensors; ++t)
+#pragma unroll
+      for (ushort r = 0; r < Rows; ++r) {
+        if (r >= p.rows) break;
+        partials[at(split, t, r)] = sums[t][r];
+      }
+    device atomic_uint *counter = counters + p.out_offset / GGUF_COLUMN_COLUMNS + tile;
+    if (!split_arrive_last_simdgroup(counter, p.splits, lane)) return;
+#pragma unroll
+    for (ushort t = 0; t < Tensors; ++t)
+#pragma unroll
+      for (ushort r = 0; r < Rows; ++r) {
+        if (r >= p.rows) break;
+        sums[t][r] = split_sum(sums[t][r], split, p.splits, [&](uint s) { return partials[at(s, t, r)]; });
+      }
+    split_release(counter, lane);
+  }
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) {
+    if (r >= p.rows) break;
+    const ulong at = ulong(r) * p.out_stride + destination;
+    if constexpr (GateUp)
+      output[at] = Out(float(bfloat(sums[1][r])) * splash_silu(float(bfloat(sums[0][r]))));
+    else
+      output[at] = Out(sums[0][r]);
+  }
+}
+
+} // namespace gguf_column
+
+kernel void gguf_column_q4k_a(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]], GGUF_COLUMN_SPLIT_ARGS(5),
+                              constant GgufColumnParams &p [[buffer(7)]], GGUF_COLUMN_THREAD_ARGS) {
+  threadgroup gguf_column::Q4kShared<false> shared;
+  gguf_column::project_q4k<false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, output, partials, counters, p,
+                                          group.x, group.y, sg, lane, shared);
+}
+
+kernel void gguf_column_q4k_a_f32(GGUF_COLUMN_ARGS, device float *output [[buffer(4)]], GGUF_COLUMN_SPLIT_ARGS(5),
+                                  constant GgufColumnParams &p [[buffer(7)]], GGUF_COLUMN_THREAD_ARGS) {
+  threadgroup gguf_column::Q4kShared<false> shared;
+  gguf_column::project_q4k<false, float>(input, {w0, w1, meta}, {w0, w1, meta}, output, partials, counters, p,
+                                         group.x, group.y, sg, lane, shared);
+}
+
+kernel void gguf_column_q4k_gate_up(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
+                                    device uchar *up_w0 [[buffer(5)]], device uchar *up_w1 [[buffer(6)]],
+                                    device uchar *up_meta [[buffer(7)]], GGUF_COLUMN_SPLIT_ARGS(8),
+                                    constant GgufColumnParams &p [[buffer(10)]], GGUF_COLUMN_THREAD_ARGS) {
+  threadgroup gguf_column::Q4kShared<true> shared;
+  gguf_column::project_q4k<true, bfloat>(input, {w0, w1, meta}, {up_w0, up_w1, up_meta}, output, partials, counters, p,
+                                         group.x, group.y, sg, lane, shared);
+}
+
+kernel void gguf_column_q4k_fused(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS,
+                                  device bfloat *output [[buffer(10)]], GGUF_COLUMN_SPLIT_ARGS(11),
+                                  constant GgufColumnFusedParams &p [[buffer(13)]], GGUF_COLUMN_THREAD_ARGS) {
+  threadgroup gguf_column::Q4kShared<false> shared;
+  GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);
+  const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};
+  gguf_column::project_q4k<false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, output, partials, counters, segment,
+                                          local, group.y, sg, lane, shared);
 }
 #undef GGUF_COLUMN_PLAIN
 #undef GGUF_COLUMN_THREAD_ARGS

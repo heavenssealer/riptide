@@ -4,7 +4,7 @@
 // 512, an ungated shared expert of two 512-wide slices) or HxIxExK's (hidden H, intermediate I, E experts, top K,
 // routed as the 35B's), by default in the 35B UD-Q4_K_M's formats (Q4_K gate/up and Q5_K down experts, a Q8_0
 // shared expert) with an F32 router:
-//   gguf-moe-benchmark <metallib> [35b|flash-next|flint|inkling|HxIxExK] [rounds] [gate/up format] [down format]
+//   gguf-moe-benchmark <metallib> [35b|flash-next|flint|HxIxExK] [rounds] [gate/up format] [down format]
 //                      [shared format]
 // - decode steps of one lane of 1, 2 and 4 rows and of one to four lanes of 8 rows on the device's plan, each row
 //   routed to top-k experts drawn at random from all of them (random) or, per lane of 8 rows, from a pool of three
@@ -15,24 +15,25 @@
 // - prefill chunks of 64 to 2048 rows routed at random;
 // - every dispatch of the 2048-row chunk and of the 1-, 2-, 8- and 32-row steps replayed as its own command.
 //   gguf-moe-benchmark <metallib> tiles [35b|flash-next|flint] [rounds] [gate/up format] [down format] [shared format]
-// - steps of 8 to 512 rows on 8- and on 32-row expert tiles (MoeExpertTile, selectMoe's choice), routed at random or,
-//   per lane of 16 rows, from a pool of three times top-k, with the rows each routed expert takes on average;
-// - prefill chunks of 256 to 2048 rows routed at random on 32- and on 64-row expert tiles, each timed twice in the
-//   order 32, 64, 64, 32, with the chunk's routes per expert (not Flint's, whose routing has no 64-row passes).
+// - steps of 8 to 512 rows on staged 8- and 32-row expert tiles (MoeExpertTile, selectMoe's choice), routed at random
+//   or, per lane of 16 rows, from a pool of three times top-k, with the rows each routed expert takes on average;
+// - prefill chunks of 64 to 2048 rows routed at random on staged 32-row expert tiles and, on a GPU whose family has it,
+//   on the matrix tile (MatmulLanes::Quads), whether or not the plan takes it for the formats, with down threadgroups
+//   of one column tile and of several (MoeConfig::downColumnTiles), each timed twice, in that order and back, with the
+//   chunk's routes per expert and the plan's tile.
 // Each command runs layers of their own routes and buffers over one set of weights larger than the system cache, so a
 // layer streams its experts from DRAM: kDecodeLayers per decode step, kPrefillLayers per prefill chunk. Printed are
 // medians of GPU ms per layer over `rounds` (20) commands.
-//   gguf-moe-benchmark <metallib> partitions [35b|flash-next|flint|HxIxExK] [rounds] [gate/up format] [down format]
+//   gguf-moe-benchmark <metallib> chained [35b|flash-next|flint|HxIxExK] [rounds] [gate/up format] [down format]
 //                      [shared format]
-// - decode steps of 1, 2, 3, 4, 8 and 16 rows routed at random and pooled, on the 8-row expert tiles of one K
-//   partition, of two in the gate/up pass, in the down pass and in both (MoeConfig::gateUpPartitions,
-//   downPartitions), timed in the order 1/1, 2/1, 1/2, 2/2, 2/2, 1/2, 2/1, 1/1, with the threadgroups a core each
-//   pass launches on one partition (its column tiles times the tiles the step fills, over the cores), the share of
-//   tiles on the column tile and the plan's partitions: the numbers behind MoeCalibration's law.
+// - decode steps of 1, 2, 3, 8, 12, 16, 24, 32, 48 and 64 rows in lanes of up to 16, pooled and random, on the
+//   device's plan with its passes apart and chained in one dispatch (MoeConfig::chainedPasses), each round timing both
+//   in turn: the median of each and the mean and SE of their paired difference over the rounds, per layer and per 40
+//   layers (a 35B decode cycle), and the passes the plan picks.
 //   gguf-moe-benchmark <metallib> int8 [35b|flash-next|flint] [rounds] [gate/up format] [down format] [shared format]
-// - prefill chunks of 64 to 2048 rows routed at random, on the staged expert passes and on the int8 passes
-//   (MoeConfig::int8Passes, MLX affine 4- and 5-bit formats, af4g64 throughout by default), with the routes per
-//   expert, the rows each routed expert takes on average and the passes the plan picks.
+// - prefill chunks of 64 to 2048 rows routed at random, on the bf16 expert passes the device's plans take and on the
+//   int8 passes (MoeConfig::int8Passes, MLX affine 4- and 5-bit formats, af4g64 throughout by default), with the
+//   routes per expert, the rows each routed expert takes on average and the passes the plan picks.
 //   gguf-moe-benchmark <metallib> repack [rounds]
 // - the repack of streamed experts into their slots (moe_expert_load) at 1, 2, 4, 8 and 32 jobs, and of a tensor of
 //   32 experts' rows at model preparation (gguf_repack), in each of Q4_K, Q5_K, Q6_K, Q8_0, Q2_0, IQ2_XXS and af4g64
@@ -43,7 +44,6 @@
 #include "../tests/engine/MoeFixture.hpp"
 #include "DispatchReplay.hpp"
 #include "metal/CommandGraph.hpp"
-#include "metal/GgufRepackPipelines.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/GgufRepack.h"
 #include "metal/abi/MoE.h"
@@ -62,7 +62,6 @@
 #include <numeric>
 #include <random>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -89,7 +88,7 @@ using moe_fixture::upload;
 using moe_fixture::zeros;
 
 constexpr uint32_t kDecodeLayers = 16, kPrefillLayers = 2, kLaneRows = 8, kPoolTopK = 3;
-constexpr uint32_t kPrefillRows[] = {64, 128, 256, 512, 2048};
+constexpr uint32_t kPrefillRows[] = {64, 128, 256, 512, 1024, 2048};
 
 void allocate(MetalBackend &backend, MoeBuffers &m, const MoePlan &plan) {
   const auto &w = plan.workspace();
@@ -99,8 +98,8 @@ void allocate(MetalBackend &backend, MoeBuffers &m, const MoePlan &plan) {
 
 enum class Routing { Random, Pooled };
 
-int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool int8, Fmt gateUpFormat, Fmt downFormat,
-           Fmt sharedFormat, bool tiles, bool partitions, bool kitaniCheck) {
+int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fmt gateUpFormat, Fmt downFormat,
+           Fmt sharedFormat, bool tiles, bool chained, bool kitaniCheck) {
   const uint32_t H = shape.hiddenSize, I = shape.expertIntermediateSize, E = shape.experts,
                  topK = shape.expertsPerToken;
   std::mt19937 local(9);
@@ -117,22 +116,19 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
   // An ungated block's weights carry no scalar gate.
   const QuantizedSegment sharedGateSegment =
       shape.sharedGate ? floatSegment(backend, sharedGate, 1, H) : QuantizedSegment{};
-  const std::vector<float> scales(3 * E, 1.0f), bias(E, 0.0f);
-  // A block without a shared expert (Inkling's) binds no shared planes: addExperts binds the slot table there.
-  const auto shared = [&](uint32_t rows, uint32_t k) {
-    return shape.sharedSlices ? planes(sharedFormat, shape.sharedSlices * rows, k) : QuantizedSegment{};
-  };
+  const std::vector<float> scales(3 * E, 1.0f);
   BlockMoeWeights gguf{routerSegment, sharedGateSegment,
-                       {planes(gateUpFormat, E * I, H), shared(I, H)},
-                       {planes(gateUpFormat, E * I, H), shared(I, H)},
-                       {planes(downFormat, E * H, I), shared(H, I)},
+                       {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
+                       {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
+                       {planes(downFormat, E * H, I), planes(sharedFormat, shape.sharedSlices * H, I)},
                        upload(backend, scales.data(), scales.size() * sizeof(float), "moe-expert-scales"),
                        splash::model::residentExpertSlots(backend, E), E};
   gguf.chunks = splash::ops::residentExpertChunks(gguf);
-  if (shape.selectionBias)
-    gguf.selectionBias = upload(backend, bias.data(), bias.size() * sizeof(float), "moe-selection-bias");
   const std::array<const BlockMoeWeights *, 1> blocks{&gguf};
   const uint32_t routerFormat = splash::ops::moeRouterFormat(blocks);
+  // The plans follow the experts' formats as a target's do (QwenTargetGeometry::finish), but for the int8 passes,
+  // which the int8 mode alone runs.
+  shape.gridLookupExperts = splash::ops::moeGridLookupExperts(blocks);
   // Rows whose expert e scores 4 x[e]: the first E inputs rank the experts, the row's routes at 1 - 0.05 rank and the
   // others below 0.05.
   const auto input = [&](uint32_t rows, Routing routing, uint32_t laneRows) {
@@ -157,7 +153,7 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
   };
   const auto layers = [&](const MoePlan &plan, Routing routing, uint32_t laneRows = kLaneRows) {
     Layers l;
-    l.buffers.resize(plan.rows() <= (tiles ? 8 : 4) * kLaneRows ? kDecodeLayers : kPrefillLayers);
+    l.buffers.resize(plan.rows() <= (tiles || chained ? 8 : 4) * kLaneRows ? kDecodeLayers : kPrefillLayers);
     for (MoeBuffers &b : l.buffers) {
       // The rows a narrow step's passes read in place (MoePlan::inputRows), past its own unrouted.
       b.input = bfloatBuffer(backend, input(plan.inputRows(), routing, laneRows), "input");
@@ -210,8 +206,6 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
         });
         if (selected == candidate.graph.dispatches().end())
           throw std::runtime_error("Kitani probe needs its M1 Max plan, Q4_K gate/up and shared gates, and SPLASH_M1_KITANI_OPT=1");
-        // Route grouping uses atomics. Compare intermediate rows by their input / expert
-        // route ID rather than by the transient order in which Metal grouped them.
         const auto snapshot = [&](const Layers &run) {
           std::vector<uint16_t> result;
           for (const MoeBuffers &buf : run.buffers) {
@@ -242,38 +236,56 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     }
     return 0;
   }
-  if (partitions) {
-    const auto partitioned = [&](uint32_t rows, uint8_t gateUp, uint8_t down) {
-      splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
-      config.gateUpPartitions = gateUp;
-      config.downPartitions = down;
+  if (chained) {
+    // The device's passes apart (no chaining), and chained.
+    const splash::ops::KernelCalibration law = splash::ops::KernelCalibration::of(backend.capabilities());
+    const auto planOf = [&](uint32_t rows, bool chain) {
+      splash::ops::MoeConfig config =
+          splash::ops::selectMoe(law, splash::ops::Int8Activations::On, splash::ops::StepKind::Decode, shape,
+                                 routerFormat, rows, splash::ops::MoeChaining::Off);
+      config.chainedPasses = chain;
       return MoE::plan(shape, rows, config);
     };
-    // The live tiles of a command's layers, on average.
-    const auto liveTiles = [&](const Layers &l) {
-      double sum = 0.0;
-      for (const MoeBuffers &b : l.buffers) sum += *static_cast<const uint32_t *>(b.scratch.tileCount.contents());
-      return sum / l.buffers.size();
-    };
     static_cast<void>(time(layers(plans.moe(shape, routerFormat, 2048, splash::ops::StepKind::Prefill), Routing::Random)));
-    const uint32_t cores = backend.capabilities().gpuCoreCount;
-    printf("  rows | routing | tiles | threadgroups a core gate/up, down | column tiles | ms 1/1 | 2/1 | 1/2 | 2/2 | "
-           "2/1, 1/2, 2/2 over 1/1 | plan\n");
-    for (const uint32_t rows : {1u, 2u, 3u, 4u, 8u, 16u})
-      for (const Routing routing : {Routing::Random, Routing::Pooled}) {
-        const Layers one = layers(partitioned(rows, 1, 1), routing, 16), gateUp = layers(partitioned(rows, 2, 1), routing, 16),
-                     down = layers(partitioned(rows, 1, 2), routing, 16), both = layers(partitioned(rows, 2, 2), routing, 16);
-        double ms[4] = {time(one), time(gateUp), time(down), time(both)};
-        ms[3] = (ms[3] + time(both)) / 2;
-        ms[2] = (ms[2] + time(down)) / 2;
-        ms[1] = (ms[1] + time(gateUp)) / 2;
-        ms[0] = (ms[0] + time(one)) / 2;
-        const double live = liveTiles(one);
-        const splash::ops::MoeConfig plan = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
-        printf("  %4u | %s | %5.1f | %5.1f, %5.1f | %3.0f%% | %.4f | %.4f | %.4f | %.4f | %.3f, %.3f, %.3f | %u/%u\n", rows,
-               routing == Routing::Random ? "random" : "pooled", live, I / GGUF_STAGED_COLUMNS * live / cores,
-               H / GGUF_TILE_COLUMNS * live / cores, columnShare(one), ms[0], ms[1], ms[2], ms[3], ms[1] / ms[0],
-               ms[2] / ms[0], ms[3] / ms[0], unsigned(plan.gateUpPartitions), unsigned(plan.downPartitions));
+    printf("  rows | routing | tiles | apart us | chained us | chained - apart us a layer | x40 ms | plan\n");
+    for (const uint32_t rows : {1u, 2u, 3u, 8u, 12u, 16u, 24u, 32u, 48u, 64u})
+      for (const Routing routing : {Routing::Pooled, Routing::Random}) {
+        // Pair each layer with the same rows and expert routes. Otherwise
+        // both plans repeat a fixed difference in work on every round.
+        const auto seed = local;
+        const Layers apart = layers(planOf(rows, false), routing, 16);
+        local = seed;
+        const Layers chain = layers(planOf(rows, true), routing, 16);
+        std::array<std::vector<double>, 2> us;
+        std::vector<double> differences;
+        for (uint32_t round = 0; round < rounds + 1; ++round) {
+          std::array<double, 2> sample{};
+          for (uint32_t k = 0; k < 2; ++k) {
+            const uint32_t v = (round + k) % 2;
+            sample[v] = backend.submitCommandAsync((v ? chain : apart).graph.dispatches()).wait().gpuSeconds * 1e6 /
+                        apart.buffers.size();
+          }
+          if (!round) continue;   // the first round warms the pipelines
+          us[0].push_back(sample[0]);
+          us[1].push_back(sample[1]);
+          differences.push_back(sample[1] - sample[0]);
+        }
+        for (std::vector<double> &v : us) std::sort(v.begin(), v.end());
+        // The live tiles the layers' groupings wrote.
+        double live = 0.0;
+        for (const MoeBuffers &b : apart.buffers)
+          live += *static_cast<const uint32_t *>(b.scratch.tileCount.contents());
+        live /= apart.buffers.size();
+        double mean = 0.0, variance = 0.0;
+        for (const double d : differences) mean += d / differences.size();
+        for (const double d : differences) variance += (d - mean) * (d - mean) / (differences.size() - 1);
+        const double se = std::sqrt(variance / differences.size());
+        printf("  %4u | %s | %5.1f | %7.2f | %7.2f | %+6.2f +- %4.2f | %+6.3f +- %5.3f | %s\n", rows,
+               routing == Routing::Random ? "random" : "pooled", live, us[0][us[0].size() / 2],
+               us[1][us[1].size() / 2], mean, se, mean * 40 / 1e3, se * 40 / 1e3,
+               plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration().chainedPasses
+                   ? "chained"
+                   : "apart");
       }
     return 0;
   }
@@ -291,9 +303,13 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
       }
       return sum / l.buffers.size();
     };
-    const auto tiled = [&](uint32_t rows, splash::ops::MoeExpertTile tile) {
+    const auto tiled = [&](uint32_t rows, splash::ops::MoeExpertTile tile, bool matrix = false,
+                           uint8_t downColumnTiles = 1) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
       config.expertTile = tile;
+      config.matrixTile = matrix;
+      config.chainedPasses = false;
+      config.downColumnTiles = downColumnTiles;
       return MoE::plan(shape, rows, config);
     };
     // Warm the clocks as the default mode's prefill chunks do.
@@ -308,17 +324,26 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
                routing == Routing::Random ? "random" : "pooled", rowsPerExpert(m8, rows), eight, thirtyTwo,
                thirtyTwo / eight, uint32_t(plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration().expertTile));
       }
-    // Two shared slices (Flint's routing) have no 64-row passes (MoePlan).
-    if (shape.sharedSlices == 2) return 0;
-    printf("  rows | routes per expert | M32 ms | M64 ms | M64/M32 | plan's tile\n");
-    for (const uint32_t rows : {256u, 512u, 768u, 1024u, 1536u, 2048u}) {
-      const Layers m32 = layers(tiled(rows, splash::ops::MoeExpertTile::M32), Routing::Random);
-      const Layers m64 = layers(tiled(rows, splash::ops::MoeExpertTile::M64), Routing::Random);
-      const double a = time(m32), b = time(m64), b2 = time(m64), a2 = time(m32);
-      const double thirtyTwo = (a + a2) / 2, sixtyFour = (b + b2) / 2;
-      printf("  %4u | %6.2f | %.4f | %.4f | %.3f | M%u\n", rows, double(rows) * topK / E, thirtyTwo, sixtyFour,
-             sixtyFour / thirtyTwo,
-             uint32_t(plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration().expertTile));
+    // Apple9 has no matrix tile.
+    const bool matrixTile =
+        splash::ops::KernelCalibration::of(backend.capabilities()).matmulLanes == splash::ops::MatmulLanes::Quads;
+    printf("  rows | routes per expert | M32 ms%s | plan's tile\n",
+           matrixTile ? " | matrix ms | matrix/M32 | matrix, wide down ms | /M32" : "");
+    for (const uint32_t rows : {64u, 128u, 256u, 512u, 768u, 1024u, 1536u, 2048u}) {
+      std::vector<Layers> runs;
+      runs.push_back(layers(tiled(rows, splash::ops::MoeExpertTile::M32), Routing::Random));
+      if (matrixTile)
+        for (const uint8_t down : {uint8_t{1}, splash::ops::kMoeDownColumnTiles})
+          runs.push_back(layers(tiled(rows, splash::ops::MoeExpertTile::M32, true, down), Routing::Random));
+      std::vector<double> ms(runs.size());
+      for (size_t i = 0; i < runs.size(); ++i) ms[i] = time(runs[i]);
+      for (size_t i = runs.size(); i-- > 0;) ms[i] = (ms[i] + time(runs[i])) / 2;
+      printf("  %4u | %6.2f | %.4f", rows, double(rows) * topK / E, ms[0]);
+      for (size_t i = 1; i < runs.size(); ++i) printf(" | %.4f | %.3f", ms[i], ms[i] / ms[0]);
+      const splash::ops::MoeConfig plan =
+          plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
+      printf(" | M%u%s%s\n", uint32_t(plan.expertTile), plan.matrixTile ? " matrix" : "",
+             plan.downColumnTiles > 1 ? ", wide down" : "");
     }
     return 0;
   }
@@ -326,13 +351,14 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     const auto passes = [&](uint32_t rows, bool on) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
       config.int8Passes = on;
+      if (on) config.matrixTile = config.chainedPasses = false;
       return MoE::plan(shape, rows, config);
     };
     // The plan's passes where every block's experts take them (MoeShape::int8Experts).
     MoeShape int8Shape = shape;
     int8Shape.int8Experts = true;
     static_cast<void>(time(layers(passes(2048, false), Routing::Random)));
-    printf("  rows | routes per expert | rows per routed expert | staged ms | int8 ms | int8/staged | tile | plan\n");
+    printf("  rows | routes per expert | rows per routed expert | bf16 ms | int8 ms | int8/bf16 | bf16 tile | plan\n");
     for (const uint32_t rows : {64u, 96u, 128u, 160u, 192u, 256u, 320u, 384u, 512u, 768u, 1024u, 2048u}) {
       const Layers staged = layers(passes(rows, false), Routing::Random);
       const Layers quantized = layers(passes(rows, true), Routing::Random);
@@ -347,9 +373,10 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
           if (selected[route] < E && !seen[selected[route]]++) ++distinct;
         perExpert += double(rows) * topK / std::max(distinct, 1u) / staged.buffers.size();
       }
-      printf("  %4u | %5.2f | %6.2f | %.4f | %.4f | %.3f | M%u | %s\n", rows, double(rows) * topK / E, perExpert,
-             before, after, after / before, uint32_t(passes(rows, false).configuration().expertTile),
-             plans.moe(int8Shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration().int8Passes ? "int8" : "staged");
+      const splash::ops::MoeConfig bf16 = passes(rows, false).configuration();
+      printf("  %4u | %5.2f | %6.2f | %.4f | %.4f | %.3f | M%u%s | %s\n", rows, double(rows) * topK / E, perExpert,
+             before, after, after / before, uint32_t(bf16.expertTile), bf16.matrixTile ? " matrix" : "",
+             plans.moe(int8Shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration().int8Passes ? "int8" : "bf16");
     }
     return 0;
   }
@@ -417,7 +444,6 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
 
 // The repack of native expert rows into slot planes (moe_expert_load) and into an image (gguf_repack).
 int repackTiming(MetalBackend &backend, uint32_t rounds) {
-  const auto gpu = backend.capabilities().gpuClass();
   struct Case {
     const char *shape;
     Fmt gateUp, down;
@@ -497,7 +523,7 @@ int repackTiming(MetalBackend &backend, uint32_t rounds) {
       for (uint32_t l = 0; l < layers; ++l) {
         std::vector<uint32_t> ids(jobs);
         std::iota(ids.begin(), ids.end(), l * jobs);
-        graph.add(splash::metal::expertLoadPipeline(gpu),
+        graph.add("moe_expert_load",
                   {staging, upload(backend, ids.data(), ids.size() * 4, "repack-slots"),
                    upload(backend, sources.data() + uint64_t{l} * jobs * 3, jobs * 3 * 8, "repack-sources")},
                   load, {MoE::expertLoadGroups(params), jobs, 3}, {MOE_EXPERT_LOAD_THREADS, 1, 1});
@@ -554,8 +580,7 @@ int repackTiming(MetalBackend &backend, uint32_t rounds) {
       p.dst_plane1 = bytes1 ? static_cast<uint32_t>(bytes0) : 0;
       p.dst_meta = static_cast<uint32_t>(bytes0 + bytes1);
       CommandGraph graph;
-      graph.add(splash::metal::ggufRepackPipeline(gpu), {src, dst}, p, {(uint64_t{n} * (K / 32) + 255) / 256, 1, 1},
-                {256, 1, 1});
+      graph.add("gguf_repack", {src, dst}, p, {(uint64_t{n} * (K / 32) + 255) / 256, 1, 1}, {256, 1, 1});
       std::memset(dst.contents(), 0xA5, dst.sizeBytes());
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       const uint8_t *image = static_cast<const uint8_t *>(dst.contents());
@@ -595,31 +620,28 @@ int main(int argc, const char *argv[]) {
         return 1;
       }
     }
-    // `tiles`, `int8` or `partitions` before the shape picks the expert tiles', passes' or K partitions' comparison.
+    // `tiles`, `int8` or `chained` before the shape picks the expert tiles', int8 passes' or chained passes' comparison.
     std::vector<const char *> args(argv, argv + argc);
     const bool tiles = args.size() > 2 && std::string(args[2]) == "tiles";
     const bool int8 = args.size() > 2 && std::string(args[2]) == "int8";
-    const bool partitions = args.size() > 2 && std::string(args[2]) == "partitions";
+    const bool chained = args.size() > 2 && std::string(args[2]) == "chained";
     const bool kitaniCheck = args.size() > 2 && std::string(args[2]) == "kitani-check";
-    if (tiles || int8 || partitions || kitaniCheck) args.erase(args.begin() + 2);
+    if (tiles || int8 || chained || kitaniCheck) args.erase(args.begin() + 2);
     const size_t count = args.size();
     const std::string shapeName = count > 2 ? args[2] : "35b";
+    // The int8 passes take MLX affine 4- and 5-bit experts alone (quant_moe_int8_format): int8 runs af4g64
+    // throughout by default.
+    const Fmt mlx = Fmt(GGUF_FMT_AF4G64);
+    const Fmt gateUp = count > 4 ? fmtNamed(args[4]) : int8 ? mlx : Q4K,
+              down = count > 5 ? fmtNamed(args[5]) : int8 ? mlx : Q5K,
+              shared = count > 6 ? fmtNamed(args[6]) : int8 ? mlx : Q80;
     // Or HxIxExK: hidden H, intermediate I, E experts, top K, routed as the 35B's (softmax, a gated shared slice).
     uint32_t custom[4] = {};
     const bool sized = std::sscanf(shapeName.c_str(), "%ux%ux%ux%u", &custom[0], &custom[1], &custom[2], &custom[3]) == 4;
-    const bool inkling = shapeName == "inkling";
-    // The int8 passes take MLX affine 4- and 5-bit experts alone (quant_moe_int8_format): int8 runs af4g64
-    // throughout by default. Inkling-2-Mini's GGUF takes NVFP4 gate/up and NVFP4_64 down experts, whose blocks divide
-    // its K of 2304 and 1152 (Q5_K's 256 does not divide 1152).
-    const Fmt mlx = Fmt(GGUF_FMT_AF4G64);
-    const Fmt gateUp = count > 4 ? fmtNamed(args[4]) : int8 ? mlx : inkling ? NVFP4 : Q4K,
-              down = count > 5 ? fmtNamed(args[5]) : int8 ? mlx : inkling ? NVFP464 : Q5K,
-              shared = count > 6 ? fmtNamed(args[6]) : int8 ? mlx : Q80;
-    if (count < 2 || count > 7 ||
-        (shapeName != "35b" && shapeName != "flash-next" && shapeName != "flint" && !inkling && !sized) ||
+    if (count < 2 || count > 7 || (shapeName != "35b" && shapeName != "flash-next" && shapeName != "flint" && !sized) ||
         gateUp == FMT_COUNT || down == FMT_COUNT || shared == FMT_COUNT) {
-      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|partitions] [35b|flash-next|flint|inkling|HxIxExK] "
-                   "[rounds] [gate/up format] [down format] [shared format]\n";
+      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|chained] [35b|flash-next|flint|HxIxExK] [rounds] "
+                   "[gate/up format] [down format] [shared format]\n";
       return 2;
     }
     const bool flashNext = shapeName == "flash-next", flint = shapeName == "flint";
@@ -630,35 +652,24 @@ int main(int argc, const char *argv[]) {
       shape.sharedSlices = 2;
       shape.sharedGate = false;
     }
-    // Inkling-2-Mini's (model/Inkling2Loop.hpp): 128 experts of 1152, top 8, no shared expert, a selection bias, the
-    // routes scaled by 8, gate and up softcapped at 4 and 25.
-    if (inkling)
-      shape = {.hiddenSize = 2304,
-               .experts = 128,
-               .expertsPerToken = 8,
-               .expertIntermediateSize = 1152,
-               .router = splash::ops::MoeRouter::SigmoidNormalized,
-               .sharedSlices = 0,
-               .sharedGate = false,
-               .selectionBias = true,
-               .routedScale = 8.0F,
-               .gateSoftcap = 4,
-               .upSoftcap = 25};
-    // A format whose block does not divide its projection's K would read past its rows' planes.
-    const auto divides = [](Fmt f, uint32_t k) { return k % kQuantFormats[f].block_elements == 0; };
-    for (const auto &[f, k, name] : {std::tuple{gateUp, shape.hiddenSize, "gate/up"},
-                                     std::tuple{down, shape.expertIntermediateSize, "down"},
-                                     std::tuple{shared, shape.sharedSlices ? shape.hiddenSize : 0u, "shared"},
-                                     std::tuple{shared, shape.sharedSlices ? shape.expertIntermediateSize : 0u, "shared"}})
-      if (!divides(f, k)) {
-        std::cerr << "gguf-moe-benchmark: " << name << " format " << fmtName(f) << "'s blocks of "
-                  << kQuantFormats[f].block_elements << " do not divide K = " << k << '\n';
-        return 2;
-      }
+    // A format's native blocks tile the K it multiplies, gate/up's H and down's I (the shared slices' both): the
+    // fixtures draw whole blocks, and a 1,152-wide down in Q5_K (256-element blocks) read past them.
+    const auto blocksTile = [](Fmt f, uint32_t K) { return K % kQuantFormats[f].block_elements == 0; };
+    if (!blocksTile(gateUp, H) || !blocksTile(down, I) || !blocksTile(shared, H) || !blocksTile(shared, I)) {
+      std::cerr << "gguf-moe-benchmark: " << fmtName(gateUp) << "/" << fmtName(down) << "/" << fmtName(shared)
+                << " do not tile " << H << "x" << I << ": gate/up's blocks divide H, down's I and the shared "
+                << "format's both (e.g. 2304x1152x128x8 q4k iq4nl q80)\n";
+      return 2;
+    }
     try {
+      const unsigned long rounds = count > 3 ? std::stoul(args[3]) : 20;
+      // Chained reports the standard error of paired differences. Every
+      // timing includes an extra round for warmup.
+      if (rounds < (chained ? 2u : 1u) || rounds >= UINT32_MAX)
+        throw std::invalid_argument(chained ? "chained needs at least two timing rounds below UINT32_MAX"
+                                            : "expected a positive round count below UINT32_MAX");
       MetalBackend backend(args[1]);
-      return timing(backend, shape, count > 3 ? std::stoul(args[3]) : 20, int8, gateUp, down, shared, tiles,
-                    partitions, kitaniCheck);
+      return timing(backend, shape, rounds, int8, gateUp, down, shared, tiles, chained, kitaniCheck);
     } catch (const std::exception &error) {
       std::cerr << "gguf-moe-benchmark: " << error.what() << '\n';
       return 1;
