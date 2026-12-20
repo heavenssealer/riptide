@@ -371,13 +371,15 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   if (config_.tile == LinearTile::GgufRegister) {
     const uint64_t rows = storageRows();
     const LinearInput tbl = table();
+    const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
+    const uint32_t counterTile = config_.oneGateUpPass ? 32u : GGUF_TILE_COLUMNS;
     return {tableBytes(k, rows, tbl), tableSumsBytes(tbl, k, rows),
-            config_.splits > 1 ? config_.splits * rows * n * sizeof(float) : 0,
-            config_.splits > 1 ? uint64_t{n / GGUF_TILE_COLUMNS} * sizeof(uint32_t) : 0};
+            config_.splits > 1 ? config_.splits * rows * columns * sizeof(float) : 0,
+            config_.splits > 1 ? uint64_t{n / counterTile} * sizeof(uint32_t) : 0};
   }
   if (config_.tile == LinearTile::GgufPrefill && config_.mmaPrefill && config_.splits > 1) {
     const uint64_t rowTiles = (workload_.rows + kMmaPrefillRows - 1) / kMmaPrefillRows;
-    return {0, 0, uint64_t{config_.splits} * workload_.rows * n * sizeof(float),
+    return {0, 0, uint64_t{config_.splits} * rowTiles * kMmaPrefillRows * n * sizeof(float),
             rowTiles * (n / GGUF_TILE_COLUMNS) * sizeof(uint32_t)};
   }
   // Int8 prefill: the codes and scales of the stored rows.

@@ -951,6 +951,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()));
   // The arenas by what streams of the model, from the geometry its target's
   // files give: whatever streams, its projections are those of its formats.
+  const bool aneMixerAllowed =
+      config.aneFfn.enabled && std::getenv("SPLASH_DISABLE_ANE_MIXER") == nullptr && !ane::unavailable().has_value();
+  const auto *qwen4ExpLayout = std::get_if<model::Qwen4ExpLayout>(&config.model.target);
+  const bool canAneMixer = aneMixerAllowed && qwen4ExpLayout && !qwen4ExpLayout->looped();
   const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(requestedContextTokens);
   const auto planArenas = [&](const model::QwenTargetGeometry &target) {
     try {
@@ -962,9 +966,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       for (const bool table : {false, true}) {
         const uint64_t tableRowBytes = table ? streamable.tableRowBytes : 0;
         for (const bool experts : {false, true}) {
-          model::StreamedParts parts{.experts = experts && streamable.expertBytes, .tableRowBytes = tableRowBytes};
+          const bool streamExperts = experts && streamable.expertBytes;
+          model::StreamedParts parts{.experts = streamExperts,
+                                     .tableRowBytes = tableRowBytes,
+                                     .aneMixer = canAneMixer && !streamExperts};
           arenaBytes[experts][table] = arenas(parts);
           parts.kv = true;
+          parts.aneMixer = false;
           if (kvMaySpill) spillArenaBytes[experts][table] = arenas(parts);
         }
       }
@@ -1040,8 +1048,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   model::LoadedModel loaded;
   // The runtime's lane state and arenas as the model loaded, with its K/V in
   // memory and where it spills.
-  const bool aneMixerAllowed =
-      config.aneFfn.enabled && std::getenv("SPLASH_DISABLE_ANE_MIXER") == nullptr && !ane::unavailable().has_value();
   model::ModelMemoryPlan modelMemoryPlan, spillModelMemoryPlan;
   const auto planRuntime = [&] {
     model::StreamedParts parts = model::StreamedParts::loaded(loaded);
@@ -1749,6 +1755,11 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   AneFfnModel model;
   model.dense = !layers->empty();
   if (!model.dense) return model;
+  if (operators.calibration().simdgroupMma &&
+      std::holds_alternative<model::MuseGlimmerLayout>(loaded.descriptor.target)) {
+    model.unsupported = "Muse Glimmer 1.5 FFN exceeds Apple7/8 Neural Engine compiler limits";
+    return model;
+  }
   if (const char *reason = ops::AneFfn::unsupported(*layers)) {
     model.unsupported = reason;
     return model;

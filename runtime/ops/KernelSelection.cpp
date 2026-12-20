@@ -543,6 +543,22 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
         matrixSplits(p.matrixSplits, w, kLeastWeightBits16, cores, calibration.memoryBytesPerSecond);
     return configurations;
   }
+  if (calibration.simdgroupMma && unit.registerTakes && w.rows > GGUF_COLUMN_ROWS && w.rows <= kMaximumRegisterRows) {
+    const uint32_t tiles = tableTiles(w.rows);
+    const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
+    const uint32_t nonAffineSplits = splitsFor(p.registerSplits, n, k, w.rows, 0, cores).splits;
+    const uint32_t affineSplits =
+        splitsFor(kApple7AffineRegisterLaw, n, k, GGUF_TABLE16_ROWS, 0, cores, Passes::Two).splits;
+    configurations.push_back(
+        {.tile = LinearTile::GgufRegister, .splits = nonAffineSplits, .oneGateUpPass = gateUp, .fp32Table = true});
+    configurations.push_back({.tile = LinearTile::GgufRegister,
+                              .splits = affineSplits,
+                              .oneGateUpPass = gateUp && tiles <= 2,
+                              .fp32Table = true});
+    if (gateUp && tiles > 2)
+      configurations.push_back(
+          {.tile = LinearTile::GgufRegister, .splits = affineSplits, .oneGateUpPass = false, .fp32Table = true});
+  }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::Two));
   // One of several tensors may run the prefill tile where the shape's stages.

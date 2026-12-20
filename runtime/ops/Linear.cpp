@@ -424,13 +424,16 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
 LinearScratchSize Linear::prefillSplitScratchSize(ProjectionShape shape, uint32_t rows) const {
   LinearScratchSize bound;
   if (!calibration_.simdgroupMma || rows <= kMaximumMmaStagedRows) return bound;
+  constexpr uint32_t kMmaPrefillRows = 64;
   const LinearMatrix matrix{shape.outputSize, shape.inputSize};
-  for (uint32_t count = kMaximumMmaStagedRows + 1; count <= rows;
-       count = count < 128 ? count + 32 : (count < rows ? rows : rows + 1)) {
+  const uint32_t maxTiles = (rows + kMmaPrefillRows - 1) / kMmaPrefillRows;
+  for (uint32_t tile = 1; tile <= maxTiles; ++tile) {
+    const uint32_t count = std::min(tile * kMmaPrefillRows, rows);
     const LinearWorkload w{matrix, count, LinearEpilogue::None};
-    bound.include(LinearPlan(w, selectProjection(calibration_, int8Activations_, step_,
-                                                 selectedWorkload(w, shape.planOutputs), unitFormats(shape)))
-                      .scratchSize());
+    const LinearConfig config = selectProjection(calibration_, int8Activations_, step_,
+                                                 selectedWorkload(w, shape.planOutputs), unitFormats(shape));
+    if (config.tile != LinearTile::GgufPrefill || !config.mmaPrefill || config.splits <= 1) break;
+    bound.include(LinearPlan(w, config).scratchSize());
   }
   return bound;
 }
