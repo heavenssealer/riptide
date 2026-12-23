@@ -145,7 +145,7 @@ DraftCheckpointLoader::DraftCheckpointLoader(metal::MetalBackend &backend, Weigh
 
 WeightFile DraftCheckpointLoader::open(size_t index) {
   return loadImage(backend_, images_, "draft/", {planned_, &planned_->images[index]},
-                   [planned = planned_] { planned->checkpoint.checkUnchanged(); });
+                   [planned = planned_] { planned->checkpoint.checkUnchanged(); }, /*tryUniformQ4K=*/true);
 }
 
 WeightFile DraftCheckpointLoader::layer(uint32_t index) {

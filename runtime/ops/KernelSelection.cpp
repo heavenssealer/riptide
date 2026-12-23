@@ -312,8 +312,6 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
       return {.tile = LinearTile::GgufColumn,
               .splits = columnSplits(p.columnSplits, n, k, unit.weightBits16, cores),
               .oneGateUpPass = gateUp};
-    if (w.rows > GGUF_TABLE16_ROWS && w.rows <= 16 && n >= 65536 && !unit.affine && !gateUp)
-      return staged(p, n, k, w.rows, unit.weightBits16, cores, Passes::Two);
     if (unit.registerTakes && w.rows <= kMaximumRegisterRows) {
       const uint32_t tiles = tableTiles(w.rows);
       const bool onePassPair = gateUp && unit.oneFormat && (!unit.affine || tiles <= 2);

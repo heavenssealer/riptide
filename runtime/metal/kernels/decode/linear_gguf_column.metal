@@ -223,29 +223,35 @@ template <bool GateUp> struct Q4kShared {
   float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][GGUF_COLUMN_ROWS][32];
 };
 
-template <ushort Rows>
+template <class F, ushort Rows>
 inline void q4k_column_dot(device const bfloat *input, uint rows, uint input_size,
                            device uchar *w0, device uchar *meta, uint column,
                            uint g_begin, uint g_end, thread float (&sums)[Rows]) {
   constexpr float kSubScale = 16777216.0f;
   const uint groups = input_size / 32, units = groups / 8;
   const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
-  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * FmtQ4K::P0;
-  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * FmtQ4K::MetaBytes;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
   if (g_begin >= g_end) return;
-  FmtQ4K::Payload w = FmtQ4K::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-  FmtQ4K::Meta m = FmtQ4K::loadMeta(tmeta + ulong(g_begin / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+  typename F::Payload w = F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, nullptr);
+  typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / 8) * QUANT_TILE_ROWS * F::MetaBytes);
   for (uint g = g_begin; g < g_end; ++g) {
-    const FmtQ4K::Payload cur = w;
-    const QuantCoef k = FmtQ4K::coef(m, ushort(g & 7u));
-    const float sc = k.s.x * kSubScale;
-    const float mn = k.m.x;
+    const typename F::Payload cur = w;
+    float sc, mn;
+    if constexpr (is_same_v<F, FmtQ4KUniform>) {
+      sc = m.x * kSubScale;
+      mn = m.y;
+    } else {
+      const QuantCoef k = F::coef(m, ushort(g & 7u));
+      sc = k.s.x * kSubScale;
+      mn = k.m.x;
+    }
     if (g + 1 < g_end) {
-      w = FmtQ4K::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      w = F::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, nullptr);
       if (((g + 1) & 7u) == 0u)
-        m = FmtQ4K::loadMeta(tmeta + ulong((g + 1) / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+        m = F::loadMeta(tmeta + ulong((g + 1) / 8) * QUANT_TILE_ROWS * F::MetaBytes);
     }
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
@@ -276,7 +282,7 @@ inline void q4k_column_dot(device const bfloat *input, uint rows, uint input_siz
   }
 }
 
-template <ushort Rows>
+template <class F, ushort Rows>
 inline void q4k_column_dot_pair(device const bfloat *input, uint rows, uint input_size,
                                 device uchar *g0, device uchar *gmeta,
                                 device uchar *u0, device uchar *umeta, uint column,
@@ -287,27 +293,37 @@ inline void q4k_column_dot_pair(device const bfloat *input, uint rows, uint inpu
   const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
   const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
   const ulong meta_at = ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row;
-  device uchar *tg0 = g0 + at * FmtQ4K::P0, *tgm = gmeta + meta_at * FmtQ4K::MetaBytes;
-  device uchar *tu0 = u0 + at * FmtQ4K::P0, *tum = umeta + meta_at * FmtQ4K::MetaBytes;
+  device uchar *tg0 = g0 + at * F::P0, *tgm = gmeta + meta_at * F::MetaBytes;
+  device uchar *tu0 = u0 + at * F::P0, *tum = umeta + meta_at * F::MetaBytes;
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) gsums[r] = usums[r] = 0.0f;
   if (g_begin >= g_end) return;
-  FmtQ4K::Payload wg = FmtQ4K::load(tg0 + ulong(g_begin) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-  FmtQ4K::Payload wu = FmtQ4K::load(tu0 + ulong(g_begin) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-  FmtQ4K::Meta mg = FmtQ4K::loadMeta(tgm + ulong(g_begin / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
-  FmtQ4K::Meta mu = FmtQ4K::loadMeta(tum + ulong(g_begin / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+  typename F::Payload wg = F::load(tg0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, nullptr);
+  typename F::Payload wu = F::load(tu0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, nullptr);
+  typename F::Meta mg = F::loadMeta(tgm + ulong(g_begin / 8) * QUANT_TILE_ROWS * F::MetaBytes);
+  typename F::Meta mu = F::loadMeta(tum + ulong(g_begin / 8) * QUANT_TILE_ROWS * F::MetaBytes);
   for (uint g = g_begin; g < g_end; ++g) {
-    const FmtQ4K::Payload cg = wg, cu = wu;
-    const QuantCoef kg = FmtQ4K::coef(mg, ushort(g & 7u));
-    const QuantCoef ku = FmtQ4K::coef(mu, ushort(g & 7u));
-    const float scg = kg.s.x * kSubScale, mng = kg.m.x;
-    const float scu = ku.s.x * kSubScale, mnu = ku.m.x;
+    const typename F::Payload cg = wg, cu = wu;
+    float scg, mng, scu, mnu;
+    if constexpr (is_same_v<F, FmtQ4KUniform>) {
+      scg = mg.x * kSubScale;
+      mng = mg.y;
+      scu = mu.x * kSubScale;
+      mnu = mu.y;
+    } else {
+      const QuantCoef kg = F::coef(mg, ushort(g & 7u));
+      const QuantCoef ku = F::coef(mu, ushort(g & 7u));
+      scg = kg.s.x * kSubScale;
+      mng = kg.m.x;
+      scu = ku.s.x * kSubScale;
+      mnu = ku.m.x;
+    }
     if (g + 1 < g_end) {
-      wg = FmtQ4K::load(tg0 + ulong(g + 1) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-      wu = FmtQ4K::load(tu0 + ulong(g + 1) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      wg = F::load(tg0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, nullptr);
+      wu = F::load(tu0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, nullptr);
       if (((g + 1) & 7u) == 0u) {
-        mg = FmtQ4K::loadMeta(tgm + ulong((g + 1) / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
-        mu = FmtQ4K::loadMeta(tum + ulong((g + 1) / 8) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+        mg = F::loadMeta(tgm + ulong((g + 1) / 8) * QUANT_TILE_ROWS * F::MetaBytes);
+        mu = F::loadMeta(tum + ulong((g + 1) / 8) * QUANT_TILE_ROWS * F::MetaBytes);
       }
     }
 #pragma unroll
@@ -345,7 +361,7 @@ inline void q4k_column_dot_pair(device const bfloat *input, uint rows, uint inpu
   }
 }
 
-template <bool GateUp, class Out>
+template <class F, bool GateUp, class Out>
 inline void project_q4k(device const bfloat *input, Planes planes, Planes up,
                         device Out *output, device coherent(device) float *partials,
                         device atomic_uint *counters, const GgufColumnParams p,
@@ -359,10 +375,10 @@ inline void project_q4k(device const bfloat *input, Planes planes, Planes up,
   const uint column = tile * GGUF_COLUMN_COLUMNS + lane;
   float sums[Tensors][Rows];
   if constexpr (GateUp) {
-    q4k_column_dot_pair<Rows>(input, p.rows, K, planes.w0, planes.meta, up.w0, up.meta, column, first, last,
-                              sums[0], sums[1]);
+    q4k_column_dot_pair<F, Rows>(input, p.rows, K, planes.w0, planes.meta, up.w0, up.meta, column, first, last,
+                                 sums[0], sums[1]);
   } else {
-    q4k_column_dot<Rows>(input, p.rows, K, planes.w0, planes.meta, column, first, last, sums[0]);
+    q4k_column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.meta, column, first, last, sums[0]);
   }
 #pragma unroll
   for (ushort t = 0; t < Tensors; ++t)
@@ -416,38 +432,42 @@ inline void project_q4k(device const bfloat *input, Planes planes, Planes up,
 
 } // namespace gguf_column
 
-kernel void gguf_column_q4k_a(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]], GGUF_COLUMN_SPLIT_ARGS(5),
-                              constant GgufColumnParams &p [[buffer(7)]], GGUF_COLUMN_THREAD_ARGS) {
-  threadgroup gguf_column::Q4kShared<false> shared;
-  gguf_column::project_q4k<false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, output, partials, counters, p,
-                                          group.x, group.y, sg, lane, shared);
-}
-
-kernel void gguf_column_q4k_a_f32(GGUF_COLUMN_ARGS, device float *output [[buffer(4)]], GGUF_COLUMN_SPLIT_ARGS(5),
-                                  constant GgufColumnParams &p [[buffer(7)]], GGUF_COLUMN_THREAD_ARGS) {
-  threadgroup gguf_column::Q4kShared<false> shared;
-  gguf_column::project_q4k<false, float>(input, {w0, w1, meta}, {w0, w1, meta}, output, partials, counters, p,
-                                         group.x, group.y, sg, lane, shared);
-}
-
-kernel void gguf_column_q4k_gate_up(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
-                                    device uchar *up_w0 [[buffer(5)]], device uchar *up_w1 [[buffer(6)]],
-                                    device uchar *up_meta [[buffer(7)]], GGUF_COLUMN_SPLIT_ARGS(8),
-                                    constant GgufColumnParams &p [[buffer(10)]], GGUF_COLUMN_THREAD_ARGS) {
-  threadgroup gguf_column::Q4kShared<true> shared;
-  gguf_column::project_q4k<true, bfloat>(input, {w0, w1, meta}, {up_w0, up_w1, up_meta}, output, partials, counters, p,
-                                         group.x, group.y, sg, lane, shared);
-}
-
-kernel void gguf_column_q4k_fused(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS,
-                                  device bfloat *output [[buffer(10)]], GGUF_COLUMN_SPLIT_ARGS(11),
-                                  constant GgufColumnFusedParams &p [[buffer(13)]], GGUF_COLUMN_THREAD_ARGS) {
-  threadgroup gguf_column::Q4kShared<false> shared;
-  GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);
-  const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};
-  gguf_column::project_q4k<false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, output, partials, counters, segment,
-                                          local, group.y, sg, lane, shared);
-}
+#define GGUF_COLUMN_Q4K_INSTANCES(F, f)                                                                       \
+  kernel void gguf_column_##f##_a(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],                      \
+                                  GGUF_COLUMN_SPLIT_ARGS(5), constant GgufColumnParams &p [[buffer(7)]],      \
+                                  GGUF_COLUMN_THREAD_ARGS) {                                                  \
+    threadgroup gguf_column::Q4kShared<false> shared;                                                         \
+    gguf_column::project_q4k<F, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, output, partials,       \
+                                               counters, p, group.x, group.y, sg, lane, shared);              \
+  }                                                                                                           \
+  kernel void gguf_column_##f##_a_f32(GGUF_COLUMN_ARGS, device float *output [[buffer(4)]],                   \
+                                      GGUF_COLUMN_SPLIT_ARGS(5), constant GgufColumnParams &p [[buffer(7)]],  \
+                                      GGUF_COLUMN_THREAD_ARGS) {                                              \
+    threadgroup gguf_column::Q4kShared<false> shared;                                                         \
+    gguf_column::project_q4k<F, false, float>(input, {w0, w1, meta}, {w0, w1, meta}, output, partials,        \
+                                              counters, p, group.x, group.y, sg, lane, shared);               \
+  }                                                                                                           \
+  kernel void gguf_column_##f##_gate_up(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],                \
+                                        device uchar *up_w0 [[buffer(5)]], device uchar *up_w1 [[buffer(6)]], \
+                                        device uchar *up_meta [[buffer(7)]], GGUF_COLUMN_SPLIT_ARGS(8),       \
+                                        constant GgufColumnParams &p [[buffer(10)]], GGUF_COLUMN_THREAD_ARGS) { \
+    threadgroup gguf_column::Q4kShared<true> shared;                                                          \
+    gguf_column::project_q4k<F, true, bfloat>(input, {w0, w1, meta}, {up_w0, up_w1, up_meta}, output,         \
+                                              partials, counters, p, group.x, group.y, sg, lane, shared);     \
+  }                                                                                                           \
+  kernel void gguf_column_##f##_fused(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                \
+                                      device bfloat *output [[buffer(10)]], GGUF_COLUMN_SPLIT_ARGS(11),       \
+                                      constant GgufColumnFusedParams &p [[buffer(13)]],                       \
+                                      GGUF_COLUMN_THREAD_ARGS) {                                              \
+    threadgroup gguf_column::Q4kShared<false> shared;                                                         \
+    GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);                                                    \
+    const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};      \
+    gguf_column::project_q4k<F, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, output, partials,       \
+                                               counters, segment, local, group.y, sg, lane, shared);          \
+  }
+GGUF_COLUMN_Q4K_INSTANCES(FmtQ4K, q4k)
+GGUF_COLUMN_Q4K_INSTANCES(FmtQ4KUniform, q4ku)
+#undef GGUF_COLUMN_Q4K_INSTANCES
 #undef GGUF_COLUMN_PLAIN
 #undef GGUF_COLUMN_THREAD_ARGS
 #undef GGUF_COLUMN_SPLIT_ARGS

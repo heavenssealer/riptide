@@ -50,6 +50,7 @@ using GgufDecodeMmaKernel = void(device bfloat *, device uchar *, device uchar *
   GGUF_DECODE_MMA_ROWS(F, f, a, EpNone, bfloat) GGUF_DECODE_MMA_ROWS(F, f, a_f32, EpNone, float)               \
   GGUF_DECODE_MMA_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_MMA_ROWS(F, f, g, EpUpWithGate, bfloat)
 QUANT_FORMATS(GGUF_DECODE_MMA_FORMAT)
+GGUF_DECODE_MMA_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_DECODE_MMA_FORMAT
 #undef GGUF_DECODE_MMA_ROWS
 #undef GGUF_DECODE_MMA
@@ -145,6 +146,7 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
   GGUF_PREFILL_MMA(F, f, a, bfloat) GGUF_PREFILL_MMA(F, f, a_f32, float)                                           \
       GGUF_PREFILL_MMA_EPILOGUE(F, f, r, EpResidual) GGUF_PREFILL_MMA_EPILOGUE(F, f, g, EpUpWithGate)
 QUANT_FORMATS(GGUF_PREFILL_MMA_FORMAT)
+GGUF_PREFILL_MMA_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_PREFILL_MMA_FORMAT
 
 // The residual kernels over a view of the leading inputs of wider weight rows, for the Neural Engine FFN split's down
@@ -166,6 +168,7 @@ QUANT_FORMATS(GGUF_PREFILL_MMA_FORMAT)
                                     simd_group, stage, tl);                                                        \
   }
 QUANT_FORMATS(GGUF_PREFILL_MMA_LEADING_INPUTS)
+GGUF_PREFILL_MMA_LEADING_INPUTS(FmtQ4KUniform, q4ku)
 #undef GGUF_PREFILL_MMA_LEADING_INPUTS
 
 // Split-K prefill kernels: grid (64-row tiles, column tiles of the segment, K partitions), uniform 8-buffer binding
@@ -207,6 +210,7 @@ inline void gguf_prefill_mma_split(device bfloat *input, device uchar *w0, devic
   GGUF_PREFILL_MMA_SPLIT(F, f, a, EpNone, bfloat) GGUF_PREFILL_MMA_SPLIT(F, f, a_f32, EpNone, float)               \
       GGUF_PREFILL_MMA_SPLIT(F, f, r, EpResidual, bfloat) GGUF_PREFILL_MMA_SPLIT(F, f, g, EpUpWithGate, bfloat)
 QUANT_FORMATS(GGUF_PREFILL_MMA_SPLIT_FORMAT)
+GGUF_PREFILL_MMA_SPLIT_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_PREFILL_MMA_SPLIT_FORMAT
 #undef GGUF_PREFILL_MMA_SPLIT
 #undef GGUF_PREFILL_MMA_EPILOGUE

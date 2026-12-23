@@ -806,19 +806,26 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   if (config.oneGateUpPass) {
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
     if (!useMma || segments.size() != 1 || gates.size() != 1 ||
-        gates.front().formatId != segments.front().formatId)
+        gates.front().kernelFormat() != segments.front().kernelFormat())
       throw std::invalid_argument("a one-pass register gate/up takes single tensors of one format on Apple7/8");
     const QuantizedSegment &g = gates.front(), &u = segments.front();
     static const bool q4kNf4 = [] {
       const char *v = std::getenv("SPLASH_Q4K_NF4");
       return !v || std::string_view(v) != "0";
     }();
-    const bool useNf4Gu = q4kNf4 && lanes == 1 && u.formatId == GGUF_FMT_Q4K;
-    graph.add(useNf4Gu ? "gguf_decode_sgf_q4k_l1_gu_nf4" : prefix + u.name() + suffix + "_gu",
+    const bool useQ4kuFast = q4kNf4 && u.uniformQ4K && (lanes == 1 || lanes == 2);
+    const bool useQ4kNf4 = q4kNf4 && !u.uniformQ4K && lanes == 1 && u.formatId == GGUF_FMT_Q4K;
+    const bool useAf4Nf4 = q4kNf4 && lanes == 1 && u.formatId == GGUF_FMT_AF4G64;
+    const std::string name = useQ4kuFast ? std::string("gguf_decode_sgf_q4ku") + suffix + "_gu_nf4"
+                             : useQ4kNf4 ? "gguf_decode_sgf_q4k_l1_gu_nf4"
+                             : useAf4Nf4 ? "gguf_decode_sgf_af4g64_l1_gu_nf4"
+                                         : prefix + u.name() + suffix + "_gu";
+    const uint32_t threads = (useQ4kNf4 || useAf4Nf4 || (useQ4kuFast && lanes == 1)) ? 64u : GGUF_REGISTER_THREADS;
+    graph.add(name,
               {b.scratch.input, b.scratch.sums, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta,
                b.output, partials, counters},
               GgufDecodeParams{k, config.splits, n, u.columnOffset, 0},
-              {u.outputSize / 32, config.splits, 1}, {useNf4Gu ? 64u : GGUF_REGISTER_THREADS, 1, 1});
+              {u.outputSize / 32, config.splits, 1}, {threads, 1, 1});
     return;
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
@@ -832,16 +839,20 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
         const char *v = std::getenv("SPLASH_Q4K_NF4");
         return !v || std::string_view(v) != "0";
       }();
-      const bool useNf4 = lanes == 1 && epilogue == 'a' &&
-                          ((q4kNf4 && s.formatId == GGUF_FMT_Q4K) ||
+      const bool useQ4kuFast = q4kNf4 && epilogue == 'a' && s.uniformQ4K && (lanes == 1 || lanes == 2);
+      const bool useNf4 = !useQ4kuFast && lanes == 1 && epilogue == 'a' &&
+                          ((q4kNf4 && (s.formatId == GGUF_FMT_Q4K || s.formatId == GGUF_FMT_AF4G64)) ||
                            ((s.formatId == GGUF_FMT_Q6K || (q80Nf4 && s.formatId == GGUF_FMT_Q80)) &&
                             plan.destination() == FloatOutput::Float32 && s.outputSize >= 32768));
-      const std::string name = useNf4 ? kernelInstance(prefix + s.name() + "_l1_a_nf4", plan.destination())
-                                      : kernelInstance(prefix + s.name() + suffix + "_" + epilogue, plan.destination());
+      const std::string name =
+          useQ4kuFast ? kernelInstance(std::string("gguf_decode_sgf_q4ku") + suffix + "_a_nf4", plan.destination())
+          : useNf4    ? kernelInstance(prefix + s.name() + "_l1_a_nf4", plan.destination())
+                      : kernelInstance(prefix + s.name() + suffix + "_" + epilogue, plan.destination());
+      const uint32_t threads = (useNf4 || (useQ4kuFast && lanes == 1)) ? 64u : GGUF_REGISTER_THREADS;
       graph.add(name,
                 {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
                 GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
-                {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {useNf4 ? 64u : GGUF_REGISTER_THREADS, 1, 1});
+                {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {threads, 1, 1});
       return;
     }
     graph.add(std::string("gguf_decode_sg_") + s.name() + suffix,
@@ -857,7 +868,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
     if (useMma) {
       const bool oneFormat = segments.size() <= kFusedSegments &&
                              std::all_of(segments.begin(), segments.end(), [&](const QuantizedSegment &s) {
-                               return s.formatId == segments.front().formatId;
+                               return s.kernelFormat() == segments.front().kernelFormat();
                              });
       if (!oneFormat) {
         for (const QuantizedSegment &s : segments) tensor(s, 'a', b.output, b.output);
@@ -869,10 +880,17 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
         const char *v = std::getenv("SPLASH_Q4K_NF4");
         return !v || std::string_view(v) != "0";
       }();
-      const bool useNf4Fused = q4kNf4 && lanes == 1 && segments.front().formatId == GGUF_FMT_Q4K;
-      graph.add(useNf4Fused ? "gguf_decode_sgf_q4k_l1_fused_nf4" : prefix + segments.front().name() + suffix + "_fused",
-                std::move(bindings), params, {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1},
-                {useNf4Fused ? 64u : GGUF_REGISTER_THREADS, 1, 1});
+      const bool useQ4kuFast = q4kNf4 && segments.front().uniformQ4K && (lanes == 1 || lanes == 2);
+      const bool useNf4Fused =
+          !useQ4kuFast && q4kNf4 && lanes == 1 &&
+          (segments.front().formatId == GGUF_FMT_Q4K || segments.front().formatId == GGUF_FMT_AF4G64);
+      const std::string name =
+          useQ4kuFast   ? std::string("gguf_decode_sgf_q4ku") + suffix + "_fused_nf4"
+          : useNf4Fused ? prefix + segments.front().name() + "_l1_fused_nf4"
+                        : prefix + segments.front().name() + suffix + "_fused";
+      const uint32_t threads = (useNf4Fused || (useQ4kuFast && lanes == 1)) ? 64u : GGUF_REGISTER_THREADS;
+      graph.add(name, std::move(bindings), params, {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1},
+                {threads, 1, 1});
       return;
     }
     const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
@@ -918,7 +936,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   if (gate) {
     const auto [g, u] = onePassTensors(p, *gate);
     const bool useFast = fastQ4K && u.formatId == GGUF_FMT_Q4K;
-    add(useFast ? "gguf_column_q4k_gate_up" : "gguf_column_gate_up",
+    add(useFast ? std::string("gguf_column_") + u.name() + "_gate_up" : "gguf_column_gate_up",
         {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta}, u, !useFast);
     return;
   }
@@ -929,12 +947,15 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
         plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    const bool allQ4K = fastQ4K && std::all_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) {
-                          return s.formatId == GGUF_FMT_Q4K;
-                        });
-    graph.add(allQ4K ? "gguf_column_q4k_fused" : "gguf_column_fused", std::move(bindings), params,
-              {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
-    if (!allQ4K) specializeFormats(graph, order);
+    const bool allSameQ4K =
+        fastQ4K && segments.front().formatId == GGUF_FMT_Q4K &&
+        std::all_of(segments.begin(), segments.end(), [&](const QuantizedSegment &s) {
+          return s.kernelFormat() == segments.front().kernelFormat();
+        });
+    graph.add(allSameQ4K ? std::string("gguf_column_") + segments.front().name() + "_fused" : "gguf_column_fused",
+              std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
+              {GGUF_COLUMN_THREADS, 1, 1});
+    if (!allSameQ4K) specializeFormats(graph, order);
     return;
   }
   if (w.epilogue == LinearEpilogue::HyperMix) {
@@ -953,9 +974,10 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
       continue;
     }
     const bool useFast = fastQ4K && w.epilogue == LinearEpilogue::None && s.formatId == GGUF_FMT_Q4K;
-    add(w.epilogue == LinearEpilogue::HyperLow ? "gguf_column_l"
-                                               : kernelInstance(useFast ? "gguf_column_q4k_a" : "gguf_column_a",
-                                                                plan.destination()),
+    add(w.epilogue == LinearEpilogue::HyperLow
+            ? "gguf_column_l"
+            : kernelInstance(useFast ? std::string("gguf_column_") + s.name() + "_a" : "gguf_column_a",
+                             plan.destination()),
         {b.input, s.plane0, s.plane1Slot(), s.meta, b.output}, s, !useFast);
   }
 }

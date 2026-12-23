@@ -287,16 +287,30 @@ int main(int argc, char **argv) {
       }
       std::mt19937 rng(9);
       // One image of the projection's segments, uploaded once per copy of the ring.
-      struct Image { Fmt format; uint32_t N, offset; Packed planes; };
+      struct Image { Fmt format; bool uniformQ4K; uint32_t N, offset; Packed planes; };
       std::vector<Image> images;
       uint32_t N = 0;
       uint64_t bytes = 0;
       for (size_t i = 0; i < formats.size(); ++i) {
-        const Fmt f = fmtNamed(formats[i]);
+        const bool uniform = formats[i] == "q4ku";
+        const Fmt f = uniform ? Q4K : fmtNamed(formats[i]);
         const uint32_t n = uint32_t(std::stoul(widths[i]));
         if (f == FMT_COUNT || !n || n % GGUF_TILE_COLUMNS || !K || K % 64)
           throw std::invalid_argument("bad segment " + formats[i]);
-        images.push_back({f, n, N, repack(f, makeNative(f, n, K, rng), n, K, nullptr)});
+        auto native = makeNative(f, n, K, rng);
+        Packed packed = repack(f, native, n, K, nullptr);
+        if (uniform) {
+          std::vector<uint8_t> compact(packed.meta.size() / 2);
+          auto *pairs = reinterpret_cast<float *>(compact.data());
+          for (size_t off = 0; off < packed.meta.size(); off += 16) {
+            uint16_t d[2];
+            std::memcpy(d, packed.meta.data() + off, sizeof(d));
+            *pairs++ = h2f(d[0]) * float(packed.meta[off + 4] & 63);
+            *pairs++ = -h2f(d[1]) * float(packed.meta[off + 8] & 63);
+          }
+          packed.meta = std::move(compact);
+        }
+        images.push_back({f, uniform, n, N, std::move(packed)});
         N += n;
         for (const std::vector<uint8_t> *plane : {&images.back().planes.w0, &images.back().planes.w1,
                                                   &images.back().planes.meta})
@@ -322,6 +336,7 @@ int main(int argc, char **argv) {
                                        kQuantFormats[image.format].plane1_bytes ? upload(backend, p.w1) : MetalBuffer{},
                                        upload(backend, p.meta)));
           weights.segments.back().columnOffset = image.offset;
+          weights.segments.back().uniformQ4K = image.uniformQ4K;
         }
         ring.emplace_back(N, K, std::move(weights));
         ring.back().rotation.signs = signs;
@@ -336,7 +351,7 @@ int main(int argc, char **argv) {
         const LinearWorkload w{{N, K}, rows, epilogue};
         // The policy's plan, a prefill chunk's, or a decode step's for the vocabulary head's fp32 rows.
         const LinearConfig policy = (logits ? decodeLinear : linear).plan(w, ring.front()).configuration();
-        const LinearConfig config{.tile = LinearTile::GgufPrefill};
+        const LinearConfig config{.tile = LinearTile::GgufPrefill, .mmaPrefill = linear.calibration().simdgroupMma};
         if (!logits)
           cases.push_back({"R" + std::to_string(rows), "prefill", Linear::plan(w, config, FloatOutput::BFloat16),
                            config == policy, {}});
@@ -399,7 +414,7 @@ int main(int argc, char **argv) {
         };
         // Past the matrix tile's one row group the prefill tile too.
         if (rows > kMatrixGroupRows) {
-          const LinearConfig whole{.tile = LinearTile::GgufPrefill};
+          const LinearConfig whole{.tile = LinearTile::GgufPrefill, .mmaPrefill = linear.calibration().simdgroupMma};
           if (hyper) addHyper("prefill", whole);
           else cases.push_back({line, "prefill", Linear::plan(w, whole, destination), whole == policy, {}});
         }
@@ -459,16 +474,20 @@ int main(int argc, char **argv) {
             // staged tile runs as two passes and, a rotated PQ2_0 one where the walks spread and the one-pass tile holds
             // the rows, also in one pass (pair).
             for (const bool onePass : {false, true}) {
-              if (onePass && (registerTile || !pairGate || !rotated || !wide.spread || rows > kMaximumPairRows)) continue;
+              const bool registerOnePass = registerTile && linear.calibration().simdgroupMma && pairGate &&
+                                           images.size() == 1 && rows <= kMaximumPairRows;
+              if (onePass && !registerOnePass &&
+                  (registerTile || !pairGate || !rotated || !wide.spread || rows > kMaximumPairRows))
+                continue;
               for (const bool sixteenRows : {false, true}) {
                 if (sixteenRows && (registerTile || rows > GGUF_TABLE16_ROWS)) continue;
                 const LinearConfig config{.tile = tile, .splits = splits, .spread = !registerTile && wide.spread,
                                           .oneGateUpPass = onePass, .sixteenRows = sixteenRows,
                                           .fineRows = !registerTile && fine,
                                           .fp32Table = registerTile && linear.calibration().simdgroupMma};
-                const LinearPlan plan = Linear::plan(w, config, FloatOutput::BFloat16);
+                const LinearPlan plan = Linear::plan(w, config, destination);
                 cases.push_back({line,
-                                 std::string(registerTile ? "register" : onePass ? "pair" : "staged") +
+                                 std::string(registerTile ? (onePass ? "regpair" : "register") : onePass ? "pair" : "staged") +
                                      (sixteenRows ? "16" : "") + " S" + std::to_string(splits),
                                  plan, config == policy, {}});
                 // The int8 tiles at the same plan where they take it: 16 to 32 rows, whole PQ2_0 blocks per split.
@@ -529,8 +548,9 @@ int main(int argc, char **argv) {
       // The register tile's table, prepared by its widest plan, whose plans of fewer rows read its leading tiles.
       PreparedInput table;
       const Case *widest = nullptr;
+      const auto isTable = [](LinearInput in) { return in == LinearInput::Table16 || in == LinearInput::Table16F; };
       for (const Case &c : cases)
-        if (c.plan.input() == LinearInput::Table16 && (!widest || c.plan.storageRows() > widest->plan.storageRows()))
+        if (isTable(c.plan.input()) && (!widest || c.plan.storageRows() > widest->plan.storageRows()))
           widest = &c;
       if (widest) {
         CommandGraph graph;
@@ -547,8 +567,8 @@ int main(int argc, char **argv) {
                                               ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
                               .prepared = c.codes ? PreparedInput{input, LinearInput::Int8}
-                                          : c.plan.input() == LinearInput::Table16 ? table
-                                                                                   : PreparedInput{}};
+                                          : isTable(c.plan.input()) ? table
+                                                                    : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;
         // The views of a pass's rows from row `first`, its plan's storage rows.
         const auto rowsFrom = [&](const MetalBuffer &buffer, uint32_t first, uint32_t width, const LinearPlan &plan) {

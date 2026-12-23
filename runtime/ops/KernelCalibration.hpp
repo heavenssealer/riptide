@@ -770,6 +770,11 @@ inline constexpr ProjectionCalibration kApple11Projection = [] {
 }();
 
 // Apple7/8 (M1/M2) MMA & Table16F projection calibration.
+// Zero-TGEM NF=4 register tiles (q4ku, af4g64) saturate 32 cores at ~12 TGs/core:
+// on Muse-Glimmer-1.5-30B (M1 Max), capping the mid tier at 12 TGs/core selects S2 for
+// 19968x6656 Gate+Up (0.543 vs 0.547 ms at R8; 1.099 vs 1.114 ms at R16) and S4 for
+// 6656x19968 Down (0.283 vs 0.289 ms at R8), while keeping S4 on O/QKV and S1 on 202K LM head.
+inline constexpr SplitTier kApple7RegisterTiers[] = {{4, 256}, {12, 1024}, {3, 512, 16}};
 inline constexpr SplitTier kMmaTiers[] = {{24, 512}};
 inline constexpr SplitTier kMmaPrefillTiers[] = {{8, 512, 8}};
 inline constexpr SplitTier kMmaDecodePrefillTiers[] = {{16, 512, 8}};
@@ -785,7 +790,7 @@ inline constexpr ProjectionCalibration kApple7Projection = [] {
   // Apple7/8 (32-core M1 Max): column projections with <= 7 tiles/core and K >= 4096
   // (e.g. Muse 6656x19968 Down, 6656x4096 O, 4608x6656 QKV) gain 4-10% from S2 wave balance.
   row.columnSplits = {.bits16PerCore = 512, .partitionInputs = 2048, .maximumSplits = 8};
-  row.registerSplits = TierLaw{kRegisterTiers};
+  row.registerSplits = TierLaw{kApple7RegisterTiers};
   row.stagedSplits = TierLaw{kMmaTiers};
   row.decodeRegister = {{{
       {kAlways, kAlways, kAlways, kAlways},
