@@ -612,7 +612,8 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
                Shares shares, std::function<bool()> interrupted,
                const std::array<std::vector<uint32_t>, 2> &functionRows, std::optional<bool> blocks, End end)
     : backend_(backend), linear_(linear), end_(end), shape_(shapeOf(layers, shares.most())),
-      rows_{shares.oneStep ? kMinimumRows : 0, shares.twoSteps ? 2 * kMinimumRows : 0},
+      rows_{shares.oneStep ? minimumFunctionRows(linear.calibration().simdgroupMma) : 0,
+            shares.twoSteps ? 2 * minimumFunctionRows(linear.calibration().simdgroupMma) : 0},
       steps_(shares.oneStep ? Steps::One : Steps::Two), handoff_(backend, kHandoffBound) {
   if (shares.twoSteps && !fits(static_cast<uint32_t>(layers.size()), Steps::Two))
     throw std::invalid_argument("ANE FFN split of " + std::to_string(layers.size()) +

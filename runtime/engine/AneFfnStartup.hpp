@@ -21,7 +21,7 @@ struct AneFfnSetting final {
   // (ops::ane_ffn::nearestUnits), over chunks of `minimumRows` rows or more.
   struct Given final {
     double share = 0.0;
-    uint32_t minimumRows = ops::AneFfn::kMinimumRows; // one step's least function, as calibration's
+    std::optional<uint32_t> minimumRows{};
   };
   bool enabled = true;
   std::optional<Given> given;
