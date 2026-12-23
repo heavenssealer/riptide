@@ -155,6 +155,28 @@ inline float add_norm_to_stream(device const bfloat *row_values, device const W 
                                 uint width, uint thread_index, uint lane, uint simd_group,
                                 threadgroup float *reductions, thread float (&r)[kNormColumns]) {
 #pragma clang fp reassociate(off)
+  if (width % 64 == 0) {
+    const uint spans = width / 64;
+    float sum_x = 0.0f;
+    for (uint g = simd_group; g < spans; g += 8) {
+      const uint k = g * 64 + lane * 2;
+      const float x0 = float(row_values[k]), x1 = float(row_values[k + 1]);
+      sum_x += x0 * x0;
+      sum_x += x1 * x1;
+    }
+    const float inverse_rms = rms_inverse_of_sums<8, Epsilon>(sum_x, width, reductions, thread_index, lane, simd_group);
+    float sum = 0.0f;
+    for (uint g = simd_group; g < spans; g += 8) {
+      const uint k = g * 64 + lane * 2;
+      const float r0 = row_stream[k] + (float(row_values[k]) * inverse_rms) * float(weight[k]);
+      const float r1 = row_stream[k + 1] + (float(row_values[k + 1]) * inverse_rms) * float(weight[k + 1]);
+      row_stream[k] = r0;
+      row_stream[k + 1] = r1;
+      sum += r0 * r0;
+      sum += r1 * r1;
+    }
+    return sum;
+  }
   bfloat x[kNormColumns];
   W w[kNormColumns];
   load_norm_chunk(row_values, width, 0, thread_index, x);
@@ -220,29 +242,50 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
                                       device float *sums, uint width, uint row, uint tid, uint lane, uint sg,
                                       threadgroup float *reductions) {
 #pragma clang fp reassociate(off)
+  // width is a multiple of 64 (Normalization::addRmsResidualRms). Every thread owns pair (k, k + 1) across its
+  // simdgroup's 64-column spans, avoiding both the 96-register chunk arrays (which spill on Apple7) and any
+  // mem_device barrier before store_norm_spans (each thread reads back only the stream pair it just wrote).
+  const uint spans = width / 64;
+  device const bfloat *row_values = rows + ulong(row) * width;
   device float *row_stream = stream + ulong(row) * width;
-  float r[kNormColumns];
-  W w[kNormColumns];
-  const float sum = add_norm_to_stream<W, Post>(rows + ulong(row) * width, post, row_stream, width, tid, lane, sg,
-                                                reductions, r);
-  const float inverse_next = rms_inverse_of_sums<8, Next>(sum, width, reductions + 8, tid, lane, sg);
-  if constexpr (metal::is_same<Table, NoTable>::value) {
-    for (uint begin = 0; begin < width; begin += kNormChunk) {
-      if (width > kNormChunk)
-        load_norm_chunk(row_stream, width, begin, tid, r);
-      load_norm_chunk(next, width, begin, tid, w);
-      // norm_rms_row's register path's stores, as they are there: an inline
-      // function of them both would reorder norm_rms_row's blocks, every
-      // family's.
-      for (uint i = 0; i < kNormColumns; ++i) {
-        const uint column = begin + tid + kNormThreads * i;
-        if (column < width)
-          output[row * width + column] = bfloat((r[i] * inverse_next) * float(w[i]));
+  device bfloat *row_out = output + ulong(row) * width;
+
+  float sum_x = 0.0f;
+  for (uint g = sg; g < spans; g += 8) {
+    const uint k = g * 64 + lane * 2;
+    const float x0 = float(row_values[k]), x1 = float(row_values[k + 1]);
+    sum_x += x0 * x0;
+    sum_x += x1 * x1;
+  }
+  const float inv_post = rms_inverse_of_sums<8, Post>(sum_x, width, reductions, tid, lane, sg);
+
+  float sum_r = 0.0f;
+  for (uint g = sg; g < spans; g += 8) {
+    const uint k = g * 64 + lane * 2;
+    const float r0 = row_stream[k] + (float(row_values[k]) * inv_post) * float(post[k]);
+    const float r1 = row_stream[k + 1] + (float(row_values[k + 1]) * inv_post) * float(post[k + 1]);
+    row_stream[k] = r0;
+    row_stream[k + 1] = r1;
+    sum_r += r0 * r0;
+    sum_r += r1 * r1;
+  }
+  const float inv_next = rms_inverse_of_sums<8, Next>(sum_r, width, reductions + 8, tid, lane, sg);
+
+  for (uint g = sg; g < spans; g += 8) {
+    const uint k = g * 64 + lane * 2;
+    const bfloat a = bfloat((row_stream[k] * inv_next) * float(next[k]));
+    const bfloat b = bfloat((row_stream[k + 1] * inv_next) * float(next[k + 1]));
+    row_out[k] = a;
+    row_out[k + 1] = b;
+    if constexpr (!metal::is_same<Table, NoTable>::value) {
+      if constexpr (metal::is_same_v<Table, gguf_sg::Table16F>) {
+        Table::write(reinterpret_cast<device float *>(table) + ulong(row / 8) * width * 8,
+                     sums + ulong(row / 8) * Table::sums_per_tile(width), width, g, row % 8, lane, a, b);
+      } else {
+        Table::write(table + ulong(row / 8) * width * 8,
+                     sums + ulong(row / 8) * Table::sums_per_tile(width), width, g, row % 8, lane, a, b);
       }
     }
-  } else {
-    threadgroup_barrier(mem_flags::mem_device);
-    store_norm_spans<Table>(row_stream, next, output, table, sums, inverse_next, width, row, lane, sg);
   }
 }
 #define NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W) \
@@ -407,49 +450,17 @@ inline void norm_rms_table(device const In *input, device const W *weight,
                            uint width, uint row, uint tid, uint lane, uint sg,
                            threadgroup float *reductions) {
 #pragma clang fp reassociate(off)
-  if (width <= kNormStreamingWidth) {
-    device const In *row_input = input + row * width;
-    const float inverse = rms_inverse<Epsilon>(row_input, width, reductions, tid, lane, sg);
-    store_norm_spans<Table>(row_input, weight, output, table, sums, inverse, width, row, lane, sg);
-    return;
+  device const In *row_input = input + ulong(row) * width;
+  const uint spans = width / 64;
+  float sum = 0.0f;
+  for (uint g = sg; g < spans; g += 8) {
+    const uint k = g * 64 + lane * 2;
+    const float v0 = float(row_input[k]), v1 = float(row_input[k + 1]);
+    sum += v0 * v0;
+    sum += v1 * v1;
   }
-  constexpr uint Spans = kNormChunk / 64 / 8;  // per simdgroup and chunk
-  device const In *row_input = input + row * width;
-  In x[kNormColumns];
-  load_norm_chunk(row_input, width, 0, tid, x);
-  vec<In, 2> in[Spans];
-  vec<W, 2> w[Spans];
-  const auto load_spans = [&](uint begin) {
-    for (uint j = 0; j < Spans; ++j) {
-      const uint k = begin + (sg + 8 * j) * 64 + lane * 2;
-      in[j] = k < width ? vec<In, 2>(row_input[k], row_input[k + 1]) : vec<In, 2>(In(0.0f));
-      w[j] = k < width ? vec<W, 2>(weight[k], weight[k + 1]) : vec<W, 2>(W(0.0f));
-    }
-  };
-  load_spans(0);
-  const float inverse = rms_inverse_of<Epsilon>(x, row_input, width, reductions, tid, lane, sg);
-  for (uint begin = 0; begin < width; begin += kNormChunk) {
-    if (begin)
-      load_spans(begin);
-    for (uint j = 0; j < Spans; ++j) {
-      const uint k = begin + (sg + 8 * j) * 64 + lane * 2;
-      if (k >= width)
-        break;
-      const bfloat a = bfloat((float(in[j].x) * inverse) * float(w[j].x));
-      const bfloat b = bfloat((float(in[j].y) * inverse) * float(w[j].y));
-      output[row * width + k] = a;
-      output[row * width + k + 1] = b;
-      if constexpr (metal::is_same_v<Table, gguf_sg::Table16F>) {
-        Table::write(reinterpret_cast<device float *>(table) + ulong(row / 8) * width * 8,
-                     sums + ulong(row / 8) * Table::sums_per_tile(width), width, k / 64, row % 8, lane,
-                     a, b);
-      } else {
-        Table::write(table + ulong(row / 8) * width * 8,
-                     sums + ulong(row / 8) * Table::sums_per_tile(width), width, k / 64, row % 8, lane,
-                     a, b);
-      }
-    }
-  }
+  const float inverse = rms_inverse_of_sums<8, Epsilon>(sum, width, reductions, tid, lane, sg);
+  store_norm_spans<Table>(row_input, weight, output, table, sums, inverse, width, row, lane, sg);
 }
 #define NORM_RMS_TABLE(Name, Table, In, W, ...) \
   kernel void Name(device const In *input [[buffer(0)]], \
