@@ -1653,10 +1653,10 @@ inline void decode_q4ku_nf4_gu_f32(device const float *table, device const float
   }
 }
 
-// L=2 (16-row) zero-TGEM, zero-barrier Uniform Q4_K (128 threads = 4 SGs x 16 cols = 64 cols/TG):
-// loads weight chunks once, unpacks each nibble pair once, and drives 4 independent accumulators (2 cols x 2 lanes).
-template <class Out>
-inline void decode_q4ku_l2_f32(device const float *table, device const float *sums,
+// L=2..4 (16/24/32-row) zero-TGEM, zero-barrier Uniform Q4_K (128 threads = 4 SGs x 16 cols = 64 cols/TG):
+// loads weight chunks once, unpacks each nibble pair once, and reuses them across all L lanes.
+template <class Out, uint L>
+inline void decode_q4ku_ln_f32(device const float *table, device const float *sums,
                                device uchar *w0, device uchar *meta,
                                device Out *out, device coherent(device) float *partials,
                                device atomic_uint *counters, const GgufDecodeParams p,
@@ -1681,29 +1681,56 @@ inline void decode_q4ku_l2_f32(device const float *table, device const float *su
       reinterpret_cast<device const vec<float, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES) + (fm * 4 + c);
   device const float *s32 = sums + table16_sums32_offset(K) + ulong(first) * GGUF_TABLE16_SPAN_SUMS + fn;
 
-  float2 acc[2][2] = {{float2(0.0f), float2(0.0f)}, {float2(0.0f), float2(0.0f)}};
+  float2 acc[L][2];
+#pragma unroll
+  for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0.0f);
 
   for (uint u = u0; u < u1; ++u) {
-    float2 dot[2][2] = {{float2(0.0f), float2(0.0f)}, {float2(0.0f), float2(0.0f)}};
-    float2 sum256[2] = {float2(0.0f), float2(0.0f)};
+    float2 dot[L][2];
+    float2 sum256[L];
+#pragma unroll
+    for (uint r = 0; r < L; ++r) {
+      dot[r][0] = dot[r][1] = float2(0.0f);
+      sum256[r] = float2(0.0f);
+    }
 #pragma clang loop unroll(disable)
     for (uint g = 0; g < 8; ++g) {
       const uint ch0 = *(device const uint *)(p0);
       const uint ch1 = *(device const uint *)(p0 + 8 * FmtQ4KUniform::P0);
-      const vec<float, 8> bq0 = *xt;
-      const vec<float, 8> bq1 = *(xt + ulong(K));
-      sum256[0] += *(device const float2 *)s32;
-      sum256[1] += *(device const float2 *)(s32 + tileSums);
+      if constexpr (L == 2) {
+        const vec<float, 8> bq0 = *xt;
+        const vec<float, 8> bq1 = *(xt + ulong(K));
+        sum256[0] += *(device const float2 *)s32;
+        sum256[1] += *(device const float2 *)(s32 + tileSums);
 #pragma unroll
-      for (uint f = 0; f < 4; ++f) {
-        const half2 a0 = nibble_subnormal(ch0, f);
-        const half2 a1 = nibble_subnormal(ch1, f);
-        const float2 bf0 = reinterpret_cast<thread const float2 *>(&bq0)[f];
-        const float2 bf1 = reinterpret_cast<thread const float2 *>(&bq1)[f];
-        sgmatrix::mma_mixed(dot[0][0], a0, bf0);
-        sgmatrix::mma_mixed(dot[0][1], a1, bf0);
-        sgmatrix::mma_mixed(dot[1][0], a0, bf1);
-        sgmatrix::mma_mixed(dot[1][1], a1, bf1);
+        for (uint f = 0; f < 4; ++f) {
+          const half2 a0 = nibble_subnormal(ch0, f);
+          const half2 a1 = nibble_subnormal(ch1, f);
+          const float2 bf0 = reinterpret_cast<thread const float2 *>(&bq0)[f];
+          const float2 bf1 = reinterpret_cast<thread const float2 *>(&bq1)[f];
+          sgmatrix::mma_mixed(dot[0][0], a0, bf0);
+          sgmatrix::mma_mixed(dot[0][1], a1, bf0);
+          sgmatrix::mma_mixed(dot[1][0], a0, bf1);
+          sgmatrix::mma_mixed(dot[1][1], a1, bf1);
+        }
+      } else {
+        half2 a0[4], a1[4];
+#pragma unroll
+        for (uint f = 0; f < 4; ++f) {
+          a0[f] = nibble_subnormal(ch0, f);
+          a1[f] = nibble_subnormal(ch1, f);
+        }
+#pragma unroll
+        for (uint r = 0; r < L; ++r) {
+          const vec<float, 8> bq = *(xt + ulong(r) * K);
+          sum256[r] += *(device const float2 *)(s32 + ulong(r) * tileSums);
+#pragma unroll
+          for (uint f = 0; f < 4; ++f) {
+            const float2 bf = reinterpret_cast<thread const float2 *>(&bq)[f];
+            sgmatrix::mma_mixed(dot[r][0], a0[f], bf);
+            sgmatrix::mma_mixed(dot[r][1], a1[f], bf);
+          }
+        }
       }
       p0 += QUANT_TILE_ROWS * FmtQ4KUniform::P0;
       xt += 32;
@@ -1715,7 +1742,7 @@ inline void decode_q4ku_l2_f32(device const float *table, device const float *su
       const float sc = 16777216.0f * m.x;
       const float mn = m.y;
 #pragma unroll
-      for (uint r = 0; r < 2; ++r) {
+      for (uint r = 0; r < L; ++r) {
         acc[r][nf] = fma(dot[r][nf], sc, acc[r][nf]);
         acc[r][nf] = fma(sum256[r], mn, acc[r][nf]);
       }
@@ -1726,7 +1753,7 @@ inline void decode_q4ku_l2_f32(device const float *table, device const float *su
   if (splits > 1) {
     device atomic_uint *counter = counters + (p.out_offset + tg.x * GGUF_TILE_COLUMNS) / GGUF_TILE_COLUMNS;
 #pragma unroll
-    for (uint r = 0; r < 2; ++r)
+    for (uint r = 0; r < L; ++r)
 #pragma unroll
       for (uint nf = 0; nf < 2; ++nf) {
         device coherent(device) float *slot =
@@ -1736,7 +1763,7 @@ inline void decode_q4ku_l2_f32(device const float *table, device const float *su
       }
     if (!split_arrive_last(counter, splits, tid, arrival)) return;
 #pragma unroll
-    for (uint r = 0; r < 2; ++r)
+    for (uint r = 0; r < L; ++r)
 #pragma unroll
       for (uint nf = 0; nf < 2; ++nf)
         acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
@@ -1747,7 +1774,7 @@ inline void decode_q4ku_l2_f32(device const float *table, device const float *su
     split_release(counter, tid);
   }
 #pragma unroll
-  for (uint r = 0; r < 2; ++r)
+  for (uint r = 0; r < L; ++r)
 #pragma unroll
     for (uint nf = 0; nf < 2; ++nf) {
       const uint column = p.out_offset + base + nf * 8 + fm;
@@ -1756,8 +1783,8 @@ inline void decode_q4ku_l2_f32(device const float *table, device const float *su
     }
 }
 
-template <class Out>
-inline void decode_q4ku_l2_gu_f32(device const float *table, device const float *sums,
+template <class Out, uint L>
+inline void decode_q4ku_ln_gu_f32(device const float *table, device const float *sums,
                                   device uchar *g0, device uchar *gm,
                                   device uchar *u0, device uchar *um,
                                   device Out *out, device coherent(device) float *partials,
@@ -1785,31 +1812,52 @@ inline void decode_q4ku_l2_gu_f32(device const float *table, device const float 
       reinterpret_cast<device const vec<float, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES) + (fm * 4 + c);
   device const float *s32 = sums + table16_sums32_offset(K) + ulong(first) * GGUF_TABLE16_SPAN_SUMS + fn;
 
-  float2 acc_g[2] = {float2(0.0f), float2(0.0f)};
-  float2 acc_u[2] = {float2(0.0f), float2(0.0f)};
+  float2 acc_g[L], acc_u[L];
+#pragma unroll
+  for (uint r = 0; r < L; ++r) acc_g[r] = acc_u[r] = float2(0.0f);
 
   for (uint u = u0_split; u < u1_split; ++u) {
-    float2 dot_g[2] = {float2(0.0f), float2(0.0f)};
-    float2 dot_u[2] = {float2(0.0f), float2(0.0f)};
-    float2 sum256[2] = {float2(0.0f), float2(0.0f)};
+    float2 dot_g[L], dot_u[L], sum256[L];
+#pragma unroll
+    for (uint r = 0; r < L; ++r) dot_g[r] = dot_u[r] = sum256[r] = float2(0.0f);
 #pragma clang loop unroll(disable)
     for (uint g = 0; g < 8; ++g) {
       const uint cg = *(device const uint *)(pg0);
       const uint cu_ch = *(device const uint *)(pu0);
-      const vec<float, 8> bq0 = *xt;
-      const vec<float, 8> bq1 = *(xt + ulong(K));
-      sum256[0] += *(device const float2 *)s32;
-      sum256[1] += *(device const float2 *)(s32 + tileSums);
+      if constexpr (L == 2) {
+        const vec<float, 8> bq0 = *xt;
+        const vec<float, 8> bq1 = *(xt + ulong(K));
+        sum256[0] += *(device const float2 *)s32;
+        sum256[1] += *(device const float2 *)(s32 + tileSums);
 #pragma unroll
-      for (uint f = 0; f < 4; ++f) {
-        const half2 ag = nibble_subnormal(cg, f);
-        const half2 au = nibble_subnormal(cu_ch, f);
-        const float2 bf0 = reinterpret_cast<thread const float2 *>(&bq0)[f];
-        const float2 bf1 = reinterpret_cast<thread const float2 *>(&bq1)[f];
-        sgmatrix::mma_mixed(dot_g[0], ag, bf0);
-        sgmatrix::mma_mixed(dot_u[0], au, bf0);
-        sgmatrix::mma_mixed(dot_g[1], ag, bf1);
-        sgmatrix::mma_mixed(dot_u[1], au, bf1);
+        for (uint f = 0; f < 4; ++f) {
+          const half2 ag = nibble_subnormal(cg, f);
+          const half2 au = nibble_subnormal(cu_ch, f);
+          const float2 bf0 = reinterpret_cast<thread const float2 *>(&bq0)[f];
+          const float2 bf1 = reinterpret_cast<thread const float2 *>(&bq1)[f];
+          sgmatrix::mma_mixed(dot_g[0], ag, bf0);
+          sgmatrix::mma_mixed(dot_u[0], au, bf0);
+          sgmatrix::mma_mixed(dot_g[1], ag, bf1);
+          sgmatrix::mma_mixed(dot_u[1], au, bf1);
+        }
+      } else {
+        half2 ag[4], au[4];
+#pragma unroll
+        for (uint f = 0; f < 4; ++f) {
+          ag[f] = nibble_subnormal(cg, f);
+          au[f] = nibble_subnormal(cu_ch, f);
+        }
+#pragma unroll
+        for (uint r = 0; r < L; ++r) {
+          const vec<float, 8> bq = *(xt + ulong(r) * K);
+          sum256[r] += *(device const float2 *)(s32 + ulong(r) * tileSums);
+#pragma unroll
+          for (uint f = 0; f < 4; ++f) {
+            const float2 bf = reinterpret_cast<thread const float2 *>(&bq)[f];
+            sgmatrix::mma_mixed(dot_g[r], ag[f], bf);
+            sgmatrix::mma_mixed(dot_u[r], au[f], bf);
+          }
+        }
       }
       pg0 += QUANT_TILE_ROWS * FmtQ4KUniform::P0;
       pu0 += QUANT_TILE_ROWS * FmtQ4KUniform::P0;
@@ -1820,7 +1868,7 @@ inline void decode_q4ku_l2_gu_f32(device const float *table, device const float 
     const float2 mu = *(device const float2 *)mup;
     const float scg = 16777216.0f * mg.x, scu = 16777216.0f * mu.x;
 #pragma unroll
-    for (uint r = 0; r < 2; ++r) {
+    for (uint r = 0; r < L; ++r) {
       acc_g[r] = fma(dot_g[r], scg, acc_g[r]);
       acc_g[r] = fma(sum256[r], mg.y, acc_g[r]);
       acc_u[r] = fma(dot_u[r], scu, acc_u[r]);
@@ -1835,7 +1883,7 @@ inline void decode_q4ku_l2_gu_f32(device const float *table, device const float 
     device atomic_uint *counter = counters + (p.out_offset + tg.x * 32) / 32;
     const auto slot = [&](uint r, uint s) { return partials + ((ulong(r) * slots + s) * 8 + fn) * stride + column; };
 #pragma unroll
-    for (uint r = 0; r < 2; ++r) {
+    for (uint r = 0; r < L; ++r) {
       device coherent(device) float *at_g = slot(r, tg.y);
       at_g[0] = acc_g[r].x;
       at_g[stride] = acc_g[r].y;
@@ -1845,7 +1893,7 @@ inline void decode_q4ku_l2_gu_f32(device const float *table, device const float 
     }
     if (!split_arrive_last(counter, splits, tid, arrival)) return;
 #pragma unroll
-    for (uint r = 0; r < 2; ++r) {
+    for (uint r = 0; r < L; ++r) {
       acc_g[r] = split_sum(acc_g[r], tg.y, splits, [&](uint s) {
         device coherent(device) float *at = slot(r, s);
         return float2(at[0], at[stride]);
@@ -1858,7 +1906,7 @@ inline void decode_q4ku_l2_gu_f32(device const float *table, device const float 
     split_release(counter, tid);
   }
 #pragma unroll
-  for (uint r = 0; r < 2; ++r) {
+  for (uint r = 0; r < L; ++r) {
     const float2 gate = float2(float(bfloat(acc_g[r].x)), float(bfloat(acc_g[r].y)));
     const float2 up = float2(float(bfloat(acc_u[r].x)), float(bfloat(acc_u[r].y)));
     out[ulong(r * 8 + fn) * stride + column] = Out(up.x * splash_silu(gate.x));
@@ -2176,63 +2224,70 @@ kernel void gguf_decode_sgf_q4ku_l1_fused_nf4(
   gguf_sg::decode_q4ku_nf4_f32<bfloat>(table, sums, w0, meta, out, partials, counters, q, local, tid, sg, lane,
                                        &arrival);
 }
-kernel void gguf_decode_sgf_q4ku_l2_a_nf4(
-    device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
-    device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],
-    device bfloat *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],
-    device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],
-    constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  (void)w1; (void)aux;
-  threadgroup uint arrival;
-  gguf_sg::decode_q4ku_l2_f32<bfloat>(table, sums, w0, meta, out, partials, counters, p, tg, tid, sg, lane, &arrival);
-}
-kernel void gguf_decode_sgf_q4ku_l2_a_nf4_f32(
-    device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
-    device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],
-    device float *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],
-    device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],
-    constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  (void)w1; (void)aux;
-  threadgroup uint arrival;
-  gguf_sg::decode_q4ku_l2_f32<float>(table, sums, w0, meta, out, partials, counters, p, tg, tid, sg, lane, &arrival);
-}
-kernel void gguf_decode_sgf_q4ku_l2_gu_nf4(
-    device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
-    device uchar *g0 [[buffer(2)]], device uchar *g1 [[buffer(3)]], device uchar *gm [[buffer(4)]],
-    device uchar *u0 [[buffer(5)]], device uchar *u1 [[buffer(6)]], device uchar *um [[buffer(7)]],
-    device bfloat *out [[buffer(8)]], device coherent(device) float *partials [[buffer(9)]],
-    device atomic_uint *counters [[buffer(10)]], constant GgufDecodeParams &p [[buffer(11)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  (void)g1; (void)u1;
-  threadgroup uint arrival;
-  gguf_sg::decode_q4ku_l2_gu_f32<bfloat>(table, sums, g0, gm, u0, um, out, partials, counters, p, tg, tid, sg, lane,
-                                         &arrival);
-}
-kernel void gguf_decode_sgf_q4ku_l2_fused_nf4(
-    device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
-    device uchar *w0a [[buffer(2)]], device uchar *w1a [[buffer(3)]], device uchar *ma [[buffer(4)]],
-    device uchar *w0b [[buffer(5)]], device uchar *w1b [[buffer(6)]], device uchar *mb [[buffer(7)]],
-    device uchar *w0c [[buffer(8)]], device uchar *w1c [[buffer(9)]], device uchar *mc [[buffer(10)]],
-    device bfloat *out [[buffer(11)]], device coherent(device) float *partials [[buffer(12)]],
-    device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  (void)w1a; (void)w1b; (void)w1c;
-  threadgroup uint arrival;
-  const uint t0 = p.cols[0] / GGUF_TILE_COLUMNS, t1 = t0 + p.cols[1] / GGUF_TILE_COLUMNS;
-  const uint s = tg.x < t0 ? 0 : tg.x < t1 ? 1 : 2;
-  device uchar *w0 = s == 0 ? w0a : s == 1 ? w0b : w0c;
-  device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;
-  const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};
-  const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);
-  gguf_sg::decode_q4ku_l2_f32<bfloat>(table, sums, w0, meta, out, partials, counters, q, local, tid, sg, lane,
-                                      &arrival);
-}
+#define GGUF_SGF_Q4KU_LN_KERNELS(L)                                                                             \
+  kernel void gguf_decode_sgf_q4ku_l##L##_a_nf4(                                                                \
+      device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+      device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],         \
+      device bfloat *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],                  \
+      device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],                       \
+      constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],                    \
+      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],                     \
+      uint lane [[thread_index_in_simdgroup]]) {                                                                \
+    (void)w1; (void)aux;                                                                                        \
+    threadgroup uint arrival;                                                                                   \
+    gguf_sg::decode_q4ku_ln_f32<bfloat, L>(table, sums, w0, meta, out, partials, counters, p, tg, tid, sg,      \
+                                           lane, &arrival);                                                     \
+  }                                                                                                             \
+  kernel void gguf_decode_sgf_q4ku_l##L##_a_nf4_f32(                                                            \
+      device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+      device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],         \
+      device float *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],                   \
+      device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],                       \
+      constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],                    \
+      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],                     \
+      uint lane [[thread_index_in_simdgroup]]) {                                                                \
+    (void)w1; (void)aux;                                                                                        \
+    threadgroup uint arrival;                                                                                   \
+    gguf_sg::decode_q4ku_ln_f32<float, L>(table, sums, w0, meta, out, partials, counters, p, tg, tid, sg, lane, \
+                                          &arrival);                                                            \
+  }                                                                                                             \
+  kernel void gguf_decode_sgf_q4ku_l##L##_gu_nf4(                                                               \
+      device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+      device uchar *g0 [[buffer(2)]], device uchar *g1 [[buffer(3)]], device uchar *gm [[buffer(4)]],           \
+      device uchar *u0 [[buffer(5)]], device uchar *u1 [[buffer(6)]], device uchar *um [[buffer(7)]],           \
+      device bfloat *out [[buffer(8)]], device coherent(device) float *partials [[buffer(9)]],                  \
+      device atomic_uint *counters [[buffer(10)]], constant GgufDecodeParams &p [[buffer(11)]],                 \
+      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                    \
+    (void)g1; (void)u1;                                                                                         \
+    threadgroup uint arrival;                                                                                   \
+    gguf_sg::decode_q4ku_ln_gu_f32<bfloat, L>(table, sums, g0, gm, u0, um, out, partials, counters, p, tg, tid, \
+                                              sg, lane, &arrival);                                              \
+  }                                                                                                             \
+  kernel void gguf_decode_sgf_q4ku_l##L##_fused_nf4(                                                            \
+      device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+      device uchar *w0a [[buffer(2)]], device uchar *w1a [[buffer(3)]], device uchar *ma [[buffer(4)]],         \
+      device uchar *w0b [[buffer(5)]], device uchar *w1b [[buffer(6)]], device uchar *mb [[buffer(7)]],         \
+      device uchar *w0c [[buffer(8)]], device uchar *w1c [[buffer(9)]], device uchar *mc [[buffer(10)]],        \
+      device bfloat *out [[buffer(11)]], device coherent(device) float *partials [[buffer(12)]],                \
+      device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]],            \
+      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                    \
+    (void)w1a; (void)w1b; (void)w1c;                                                                            \
+    threadgroup uint arrival;                                                                                   \
+    const uint t0 = p.cols[0] / GGUF_TILE_COLUMNS, t1 = t0 + p.cols[1] / GGUF_TILE_COLUMNS;                     \
+    const uint s = tg.x < t0 ? 0 : tg.x < t1 ? 1 : 2;                                                           \
+    device uchar *w0 = s == 0 ? w0a : s == 1 ? w0b : w0c;                                                       \
+    device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                        \
+    const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};                             \
+    const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);                                            \
+    gguf_sg::decode_q4ku_ln_f32<bfloat, L>(table, sums, w0, meta, out, partials, counters, q, local, tid, sg,   \
+                                           lane, &arrival);                                                     \
+  }
+GGUF_SGF_Q4KU_LN_KERNELS(2)
+GGUF_SGF_Q4KU_LN_KERNELS(3)
+GGUF_SGF_Q4KU_LN_KERNELS(4)
+#undef GGUF_SGF_Q4KU_LN_KERNELS
 
 kernel void gguf_decode_sgf_af4g64_l1_a_nf4(
     device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],

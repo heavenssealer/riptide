@@ -813,7 +813,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
       const char *v = std::getenv("SPLASH_Q4K_NF4");
       return !v || std::string_view(v) != "0";
     }();
-    const bool useQ4kuFast = q4kNf4 && u.uniformQ4K && (lanes == 1 || lanes == 2);
+    const bool useQ4kuFast = q4kNf4 && u.uniformQ4K && lanes <= 4;
     const bool useQ4kNf4 = q4kNf4 && !u.uniformQ4K && lanes == 1 && u.formatId == GGUF_FMT_Q4K;
     const bool useAf4Nf4 = q4kNf4 && lanes == 1 && u.formatId == GGUF_FMT_AF4G64;
     const std::string name = useQ4kuFast ? std::string("gguf_decode_sgf_q4ku") + suffix + "_gu_nf4"
@@ -839,7 +839,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
         const char *v = std::getenv("SPLASH_Q4K_NF4");
         return !v || std::string_view(v) != "0";
       }();
-      const bool useQ4kuFast = q4kNf4 && epilogue == 'a' && s.uniformQ4K && (lanes == 1 || lanes == 2);
+      const bool useQ4kuFast = q4kNf4 && epilogue == 'a' && s.uniformQ4K && lanes <= 4;
       const bool useNf4 = !useQ4kuFast && lanes == 1 && epilogue == 'a' &&
                           ((q4kNf4 && (s.formatId == GGUF_FMT_Q4K || s.formatId == GGUF_FMT_AF4G64)) ||
                            ((s.formatId == GGUF_FMT_Q6K || (q80Nf4 && s.formatId == GGUF_FMT_Q80)) &&
@@ -880,7 +880,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
         const char *v = std::getenv("SPLASH_Q4K_NF4");
         return !v || std::string_view(v) != "0";
       }();
-      const bool useQ4kuFast = q4kNf4 && segments.front().uniformQ4K && (lanes == 1 || lanes == 2);
+      const bool useQ4kuFast = q4kNf4 && segments.front().uniformQ4K && lanes <= 4;
       const bool useNf4Fused =
           !useQ4kuFast && q4kNf4 && lanes == 1 &&
           (segments.front().formatId == GGUF_FMT_Q4K || segments.front().formatId == GGUF_FMT_AF4G64);
