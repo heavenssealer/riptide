@@ -152,7 +152,6 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     PrefillStep &step = steps[index];
     planAttention(step);
     step.indexOffsets = offsets;
-    step.singleStep = steps.size() == 1;
     step.rangeFirst = layers.first;
     step.rangeEnd = layers.end;
     if (const QwenTargetDecodeBuffers *d = step.decode) {
@@ -182,11 +181,20 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       step.ffn.laneRows = step.buffers.laneRows;
     }
   }
-  // The last step's stage reads the next command's rows ahead, in the pass
-  // that runs the PLE layer.
+  // In the pass that runs the PLE layer: a command's one chunk stages its
+  // rows here, so that the work added before the PLE layer's gather runs
+  // beside its stage (Qwen4Steps::addPrefillStage), and reads the next
+  // command's rows ahead. Several chunks share one staging, so each stages
+  // at its gather (addPrefillLayer), and the last step's stage reads the
+  // next command's rows ahead.
   const uint32_t ple = weights_.layout.pleLayer;
-  if (!chunks.front().decode && layers.first <= ple && ple < layers.end)
-    steps.back().readAhead = steps_.readAhead(chunks);
+  if (!chunks.front().decode && layers.first <= ple && ple < layers.end) {
+    if (steps.size() == 1)
+      steps_.addPrefillStage(graph, steps.front().scratch, steps.front().rows * geometry_.pleHeads(),
+                              steps_.readAhead(chunks));
+    else
+      steps.back().readAhead = steps_.readAhead(chunks);
+  }
   if (aneMixer && steps.size() == ops::AneMixer::kSteps && !steps.front().decode && !layers.first &&
       layers.end == geometry_.layers && !weights_.loop && !applications_.front()->ffn.stream && !spilled.active()) {
     return addPrefillLayersAneMixer(std::span(steps), layers, *aneMixer);
@@ -248,6 +256,9 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
 }
 
 void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
+  // A group's Normalized and Hidden1 lie over its Hidden0 (targetArenaLayout,
+  // RuntimeArenas.hpp): the streams take these rows before the first mix
+  // writes Normalized over them.
   ops::HyperConnection::addInit(step.graph, step.buffers.hidden[0], step.scratch.streams, hyperShape(geometry_),
                                 step.rows);
 }
@@ -279,8 +290,10 @@ void Qwen4ExpTarget::addPrefillPle(PrefillStep &step, const Qwen4ExpLayerWeights
   const Qwen4PleWeights &ple = *layer.ple;
   const ops::NgramShape ps = ngramShape(geometry_);
   const ops::Linear &linear = this->linear(step);
-  // A decode step staged its rows beside its input (addVerifyInput).
-  if (!step.decode) steps_.addPrefillStage(step.graph, h, rows * geometry_.pleHeads(), std::move(step.readAhead));
+  // A decode step staged its rows beside its input (addVerifyInput), and
+  // a command's one chunk before its layers (addPrefill).
+  if (!step.decode && !step.singleStep)
+    steps_.addPrefillStage(step.graph, h, rows * geometry_.pleHeads(), std::move(step.readAhead));
   addPleGather(step.graph, h, rows * geometry_.pleHeads());
   linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
   linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
@@ -300,6 +313,11 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Qwen4Scratch &h = step.scratch;
   const Qwen4ExpLayerWeights &layer = *applications_[index];
+  // A prompt chunk's normalized, gate, PLE convolution and gated rows lie
+  // over its QSA scores (Qwen4Steps::prefillScratch). That holds for the
+  // order here: the loop's steps, the PLE through its captures' histories,
+  // the mixer's mix, the QSA's scores and the FFN's mix, each done with its
+  // rows before the next writes them.
   addLoop(step, index);
   addPrefillPle(step, layer);
   std::visit(
@@ -319,7 +337,11 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       },
       layer.mixer);
   addMix(step, layer.ffnHyper, b.normalized, true);
-  ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
+  // After the last mixer's state writes only the sequence ends feed the
+  // head. A layer captured for the draft still needs every row.
+  const bool lastOnly = !step.decode && index + 1 == geometry_.layers && step.sequences.size() == 1 &&
+                        !geometry_.captureSlot(index) && !layer.ffn.sharedLora && !layer.ffn.stream;
+  ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe, lastOnly);
   if (step.decode && step.decode->prismCapture) {
     const PrismCaptureBuffers &pc = *step.decode->prismCapture;
     const uint64_t off = uint64_t{index} * pc.layerStrideBytes;
@@ -562,6 +584,9 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
     }
     return d->finalHidden;
   }
+  // A group's Hidden1 lies over its Normalized (targetArenaLayout,
+  // RuntimeArenas.hpp), which the last layer's experts read before this mix
+  // writes Hidden1.
   addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);
   return step.buffers.hidden[1];
 }
@@ -809,8 +834,9 @@ void Qwen4ExpTarget::addPleGather(metal::CommandGraph &graph, const Qwen4Scratch
     ops::Embedding::add(graph, scratch.pleIndices, weights_.pleTable, scratch.pleRows, count);
     return;
   }
-  // A decode step's stage, whose beside dispatches end here
-  // (Qwen4Steps::addVerifyInput).
+  // A decode step's stage (Qwen4Steps::addVerifyInput) or a prompt chunk's
+  // (addPrefillStage), whose beside dispatches end here: the gather reads
+  // the rows it staged.
   graph.joinHost();
   // At most `count` distinct rows, each slot below it: the gather of the
   // table's rows with the staging as a table of `count` rows, so a row's

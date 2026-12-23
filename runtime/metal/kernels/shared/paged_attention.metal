@@ -22,7 +22,7 @@ inline void splash_attention_split_phase(
     constant SplashAttentionSplits &splits, constant ulong *page_tables,
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum, threadgroup float *previous_scale,
-    threadgroup atomic_uint *rescale, uint3 group, uint thread_index) {
+    threadgroup atomic_uint *rescale, uint3 group, uint thread_index, threadgroup bfloat *stage) {
   constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(QueryHeadsPerKVHead);
   static_assert(QueryHeadsPerKVHead <= 16, "a dense tile's parts take a group of at most sixteen");
   static_assert(Parts <= SPLASH_ATTENTION_DENSE_PARTS, "a list holds a place for every part of a dispatch's splits");
@@ -43,7 +43,7 @@ inline void splash_attention_split_phase(
       queries + tile.offset, splash_attention_page_table(page_tables, params, s),
       params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,
       tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
-      splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index);
+      splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index, stage);
 }
 
 // Reduce: a threadgroup of HeadDim threads per fused row of a tile, group.z
@@ -100,10 +100,12 @@ inline void splash_attention_reduce_phase(
     threadgroup float row_max[M];                                                                             \
     threadgroup float row_sum[M];                                                                             \
     threadgroup float previous_scale[M];                                                                      \
+    constexpr bool packed = is_same<CacheElement, SplashKvQ4>::value;                                         \
+    alignas(16) threadgroup bfloat stage[packed ? N * HeadDim : 1];                                           \
     threadgroup atomic_uint rescale;                                                                          \
     splash_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries>(                   \
         queries, partials, statistics, tree, layout, params, splits, page_tables, scores, probabilities,      \
-        row_max, row_sum, previous_scale, &rescale, group, thread_index);                                     \
+        row_max, row_sum, previous_scale, &rescale, group, thread_index, stage);                              \
   }
 
 // A geometry's splits (SPLASH_ATTENTION_DENSE_GEOMETRIES): INT8 pages; INT8
@@ -116,11 +118,22 @@ inline void splash_attention_reduce_phase(
   PAGED_ATTENTION_SPLIT(attention_bf16_split##Suffix, Heads, Group, HeadDim, Window, bfloat, false)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_SPLITS)
 #undef PAGED_ATTENTION_SPLITS
+PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, false)
 #undef PAGED_ATTENTION_SPLIT
 
-// Apple7/8 register-matrix splits (paged_attention_sgf.h): every dense geometry
-// (including Muse Glimmer's _kv2_g16_d128 and _kv2_g16_d128_w2047).
-#define SGF_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement)                                \
+// Apple7/8 register tile (paged_attention_sgf.h): the bindings, grid and
+// split list of the split above (SplashAttentionSplits, page tables through
+// the lane table), one simdgroup per eight fused rows of the tile's part
+// (32 x Group / Parts threads). Slots, partials and statistics are the MPP
+// tile's, so the reduces below combine them unchanged. There are no INT8
+// query codes: the register tile reads INT8 keys as exact half already.
+// A Q4 split (Staged 1) expands each page into a threadgroup bfloat stage
+// that its simdgroups share; the INT8 and BF16 splits read their pages as is.
+#define SGF_KV_STAGE_0(HeadDim)
+#define SGF_KV_STAGE_1(HeadDim) alignas(16) threadgroup bfloat kv_stage[SplashKvPageTokens * HeadDim];
+#define SGF_KV_STAGE_ARGUMENT_0
+#define SGF_KV_STAGE_ARGUMENT_1 , kv_stage
+#define SGF_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement, Staged)                         \
   kernel void Name(                                                                                           \
       device bfloat *queries [[buffer(0)]],                                                                   \
       device float *partials [[buffer(1)]],                                                                   \
@@ -135,8 +148,9 @@ SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_SPLITS)
       uint lane [[thread_index_in_simdgroup]]) {                                                              \
     constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(Group);                                                \
     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS / Parts;                                                 \
-    constexpr uint Sgs = Rows * Group / 8;                                                                    \
-    threadgroup uint query_stage[Sgs * 32 * (HeadDim / 8)];                                                   \
+    constexpr uint Simdgroups = Group / Parts;                                                                \
+    threadgroup uint query_stage[Simdgroups * 32 * (HeadDim / 8)];                                            \
+    SGF_KV_STAGE_##Staged(HeadDim)                                                                            \
     const uint split = splash_attention_split_index(splits, group.y);                                         \
     const uint kv_head = group.x;                                                                             \
     const uint s = splits.sequence[group.y], part = splits.part[group.y], split_count = splits.split_count[s];\
@@ -153,14 +167,22 @@ SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_SPLITS)
         queries + tile.offset, splash_attention_page_table(page_tables, params, s),                           \
         params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,  \
         tile.first_slot + split, splash_attention_tree(params, sequence, rows, tree, tile.first_position),    \
-        sg, lane, query_stage);                                                                               \
+        sg, lane, query_stage SGF_KV_STAGE_ARGUMENT_##Staged);                                                \
   }
+// Each dense geometry's register splits (SPLASH_ATTENTION_DENSE_GEOMETRIES),
+// INT8 and BF16 pages, and Q4 for Muse Glimmer's full layers: the MPP splits'
+// names with _sgf after _split.
 #define SGF_ATTENTION_SPLITS(Suffix, Heads, Group, HeadDim, Window, Output)                                   \
-  SGF_ATTENTION_SPLIT(attention_q8_split_sgf##Suffix, Heads, Group, HeadDim, Window, int8_t)                  \
-  SGF_ATTENTION_SPLIT(attention_bf16_split_sgf##Suffix, Heads, Group, HeadDim, Window, bfloat)
+  SGF_ATTENTION_SPLIT(attention_q8_split_sgf##Suffix, Heads, Group, HeadDim, Window, int8_t, 0)               \
+  SGF_ATTENTION_SPLIT(attention_bf16_split_sgf##Suffix, Heads, Group, HeadDim, Window, bfloat, 0)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(SGF_ATTENTION_SPLITS)
 #undef SGF_ATTENTION_SPLITS
+SGF_ATTENTION_SPLIT(attention_q4_split_sgf_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, 1)
 #undef SGF_ATTENTION_SPLIT
+#undef SGF_KV_STAGE_0
+#undef SGF_KV_STAGE_1
+#undef SGF_KV_STAGE_ARGUMENT_0
+#undef SGF_KV_STAGE_ARGUMENT_1
 
 // Bindings: the partials and statistics, the projection's packed rows (a
 // gated geometry's gates, another buffer of the dispatch for an ungated one),

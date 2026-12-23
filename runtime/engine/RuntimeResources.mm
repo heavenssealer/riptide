@@ -988,6 +988,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     return model::ModelLoadOptions{.streamedTableBytes = plan.tableBytes,
                                    .tableFileCache = config.pleFileCache,
                                    .expertMemoryBytes = plan.expertBytes,
+                                   .expertFileCache = config.expertFileCache,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
@@ -1755,11 +1756,6 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   AneFfnModel model;
   model.dense = !layers->empty();
   if (!model.dense) return model;
-  if (operators.calibration().simdgroupMma &&
-      std::holds_alternative<model::MuseGlimmerLayout>(loaded.descriptor.target)) {
-    model.unsupported = "Muse Glimmer 1.5 FFN exceeds Apple7/8 Neural Engine compiler limits";
-    return model;
-  }
   if (const char *reason = ops::AneFfn::unsupported(*layers)) {
     model.unsupported = reason;
     return model;

@@ -2138,6 +2138,19 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
       const uint64_t scores = uint64_t{prefill.scoreRows} * prefill.scoreStride;
       if (!nativeScores) nativeScores = scores;
       const std::string name = std::string(family) + "'s " + std::to_string(window) + "-token window";
+      // PLE's two bf16 streams and one fp32 stream coexist, and every
+      // history must be copied out before the mix and QSA can use them.
+      const uint64_t stream = uint64_t{kChunk} * geometry.streamWidth() * sizeof(uint16_t);
+      const auto *base = static_cast<const uint8_t *>(prefill.qsaScores.contents());
+      check(prefill.qsaScores.sizeBytes() == std::max(scores * sizeof(float), 4 * stream) &&
+                prefill.normalized.contents() == base &&
+                prefill.pleConvolution.contents() == prefill.normalized.contents() &&
+                prefill.gate.contents() == base + stream &&
+                prefill.pleGated.contents() == base + 2 * stream &&
+                prefill.pleGated.sizeBytes() == 2 * stream &&
+                verify.pleConvolution.contents() != verify.normalized.contents() &&
+                verify.pleGated.contents() != verify.qsaScores.contents(),
+            "only prefill reuses the PLE streams for the mix and QSA scores of " + name);
       check(geometry.contextTokens() == window && selects(prefill, kChunk, {window - kChunk}) &&
                 selects(verify, kVerify, std::vector<uint32_t>(verifyLanes, window - kVerify)) &&
                 selects(verify, kBlock, std::vector<uint32_t>(blockLanes, window - 2)) && scores <= nativeScores,
@@ -2419,6 +2432,102 @@ void pleHashTreeRows(MetalBackend &backend) {
     }
   }
   check(ok && branchesDiffer, "PLE hash of a tree: each row's n-grams along its path");
+}
+
+// The PLE rows of prefill commands of a prompt from a table that streams
+// (#1255): preparing a command of two chunks on the engine's thread reads no
+// row and starts no read-ahead; a host step of the command stages each
+// chunk's rows before their gather, which gives the table's rows though the
+// chunks share their staging, and the last chunk's then starts the
+// read-ahead, whose rows the next command's stages find cached.
+void prefillStagesInItsCommand(MetalBackend &backend) {
+  constexpr uint32_t kRows = 64, kChunks = 2, kHeadRows = 256, kAhead = 4096;
+  // Rows read from memory, as from the table's file, counted.
+  class MemoryRows final : public model::RowReader {
+  public:
+    explicit MemoryRows(std::vector<uint16_t> values) : values_(std::move(values)) {}
+    model::WeightReads read(uint64_t offset, std::span<uint8_t> out) override {
+      reads.fetch_add(1);
+      std::memcpy(out.data(), reinterpret_cast<const uint8_t *>(values_.data()) + offset, out.size());
+      return model::WeightReads::Uncached;
+    }
+    void checkUnchanged() override {}
+    [[nodiscard]] uint64_t size() const override { return values_.size() * sizeof(uint16_t); }
+    std::atomic<uint64_t> reads{0};
+
+  private:
+    const std::vector<uint16_t> values_;
+  };
+  model::Qwen4ExpWeights weights;
+  const model::Qwen4ExpLayout &layout = weights.layout;
+  const uint32_t heads = layout.pleHeads(), width = layout.pleHeadDimension, tableRows = heads * kHeadRows;
+  weights.pleHash.multipliers = {1, 31, 961};
+  for (uint32_t head = 0; head < heads; ++head) {
+    weights.pleHash.headOffsets.push_back(head * kHeadRows);
+    weights.pleHash.headVocabularies.push_back(kHeadRows);
+  }
+  std::mt19937 rng(1255);
+  const std::vector<uint16_t> values = bf16s(randoms(rng, uint64_t{tableRows} * width, 1.0f));
+  auto reader = std::make_unique<MemoryRows>(values);
+  const MemoryRows &rows = *reader;
+  const uint32_t rowBytes = width * sizeof(uint16_t);
+  weights.streamedTable = std::make_shared<model::SparseRowStore>(
+      model::SparseRowTable{"ple", tableRows, rowBytes, 0}, std::move(reader),
+      model::SparseRowStoreOptions{model::SparseRowStore::cacheBytesFor(tableRows, rowBytes) +
+                                       model::SparseRowStore::workingBytes(rowBytes, kAhead, 0),
+                                   std::make_shared<model::SsdReaders>(2), kAhead});
+  const model::SparseRowStore &store = *weights.streamedTable;
+  const std::array<uint32_t, 1> captured{47};
+  model::Qwen4Steps steps(weights, model::QwenTargetGeometry(layout, captured), backend, kChunks);
+  const ops::EmbeddingWeights table(tableRows, width, ops::StoredRows(upload(backend, values), GGUF_FMT_BF16));
+  // Three commands' rows.
+  std::vector<uint32_t> prompt(3 * kChunks * kRows);
+  for (uint32_t &token : prompt) token = rng() % 1000;
+  const model::QwenTargetRequest request{prompt, [](uint64_t) { return std::array<uint32_t, 3>{}; }};
+  const uint32_t count = kRows * heads;
+  const uint64_t bytes = uint64_t{count} * width * 2;
+  const MetalBuffer expected = scratch(backend, kChunks * bytes), got = scratch(backend, kChunks * bytes);
+  // The command of the prompt's rows from `position`, the first's
+  // preparation checked; whether each chunk's gather gave the table's rows.
+  bool prepared = false;
+  const auto command = [&](uint32_t position) {
+    std::array<model::QwenTargetPrefillSequence, kChunks> sequences;
+    std::array<model::QwenTargetPrefillChunk, kChunks> chunks;
+    for (uint32_t index = 0; index < kChunks; ++index) {
+      const uint32_t first = position + index * kRows;
+      sequences[index] = {.rows = kRows,
+                          .tokens = std::span(prompt).subspan(first, kRows),
+                          .request = request,
+                          .chunk = {.committed_tokens = first}};
+      chunks[index] = {.sequences = {&sequences[index], 1}, .rows = kRows};
+      static_cast<void>(steps.preparePrefill(index, chunks[index]));
+    }
+    std::vector<uint32_t> ahead = steps.readAhead(chunks);
+    if (!position) prepared = !rows.reads.load() && !store.stats().prefetchRequestedRows;
+    CommandGraph graph;
+    for (uint32_t index = 0; index < kChunks; ++index) {
+      const model::Qwen4Scratch s = steps.prefillScratch(index);
+      steps.addPrefillStage(graph, s, count, index + 1 == kChunks ? std::move(ahead) : std::vector<uint32_t>{});
+      ops::Embedding::add(graph, s.pleIndices, table, backend.view(expected, index * bytes, bytes), count);
+      graph.joinHost();
+      check(graph.command().events.back().beside == 1, "the PLE stage overlaps the independent embedding");
+      ops::Embedding::add(graph, s.pleSlots,
+                          ops::EmbeddingWeights(count, width, ops::StoredRows(s.pleStaging, GGUF_FMT_BF16)),
+                          backend.view(got, index * bytes, bytes), count);
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    return !std::memcmp(expected.contents(), got.contents(), kChunks * bytes);
+  };
+  check(command(0) && prepared,
+        "a prefill's streamed PLE rows: none read as its command is prepared, each chunk's staged in the command");
+  // However late the first command's read-ahead starts: host steps run in
+  // order on one thread, and a stage finishes the reads in flight.
+  const model::SparseRowStats::Use before = store.stats().uses[0];
+  const bool gathered = command(kChunks * kRows);
+  const model::SparseRowStats after = store.stats();
+  check(gathered && after.uses[0].stages == before.stages + kChunks &&
+            after.uses[0].readRows == before.readRows && after.prefetchReadRows,
+        "the next prefill's stages: the rows the command before it read ahead, cached");
 }
 
 using Extents = std::initializer_list<splash::test::BufferExtent>;

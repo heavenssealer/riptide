@@ -2,6 +2,7 @@
 #include "LinearInputReference.hpp"
 #include "LinearNumerics.hpp"
 #include "NormReference.hpp"
+#include "Q4PageFormatReference.hpp"
 #include "StagedKvStore.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -9,6 +10,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
+#include "model/MuseGlimmer.hpp"
 #include "model/RopeScaling.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
@@ -133,8 +135,13 @@ struct Case final {
     return test::attentionRow(int8Queries ? 1U : ops::kNever);
   }
 
+  [[nodiscard]] test::q4::Row q4Row(uint32_t tensor, uint32_t lane, uint32_t head, uint32_t token) const {
+    return test::q4::row(pool, kLayer, tensor, page(lane, token), head, token % kPageTokens);
+  }
+
   // The stored K/V of a lane's token, which the reference attends.
   [[nodiscard]] double key(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
+    if (layout.format == kv::Format::Q4) return q4Row(SPLASH_KV_KEYS, lane, head, token).load(dimension);
     const uint64_t index = splash_kv_key_element(head, token % kPageTokens, dimension, kHeadDimension);
     if (layout.format == kv::Format::BFloat16)
       return bf16ToFloat(pool.slab<uint16_t>(kLayer, SPLASH_KV_KEYS, page(lane, token))[index]);
@@ -143,6 +150,7 @@ struct Case final {
                splash_kv_scale_element(head, token % kPageTokens)];
   }
   [[nodiscard]] double value(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
+    if (layout.format == kv::Format::Q4) return q4Row(SPLASH_KV_VALUES, lane, head, token).load(dimension);
     const uint64_t index = pool.valueElement(head, token % kPageTokens, dimension);
     if (layout.format == kv::Format::BFloat16)
       return bf16ToFloat(pool.slab<uint16_t>(kLayer, SPLASH_KV_VALUES, page(lane, token))[index]);
@@ -203,9 +211,25 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
       }
     data.tables[lane] = zeroed(backend, table.size() * sizeof(SplashKvPage));
     data.pool.writeTable(table, data.tables[lane]);
+    // The previous occupant of the last page left NaN scales beyond the live tokens.
+    if (format == kv::Format::Q4)
+      for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES}) {
+        auto scales = data.pool.layerSpans(table.back(), kLayer)[tensor];
+        std::fill(scales.begin(), scales.end(), std::byte{0xff});
+      }
     for (uint32_t token = 0; token < histories[lane]; ++token)
       for (uint32_t head = 0; head < kKvHeads; ++head) {
         const uint32_t id = data.page(lane, token), place = token % kPageTokens;
+        if (format == kv::Format::Q4) {
+          std::array<float, kHeadDimension> keys, values;
+          for (uint32_t d = 0; d < kHeadDimension; ++d) {
+            keys[d] = bf16ToFloat(floatToBf16(1.5f * unit(seedOf(3, lane, head, token, d))));
+            values[d] = bf16ToFloat(floatToBf16(unit(seedOf(4, lane, head, token, d))));
+          }
+          test::q4::Encoded(keys).store(data.q4Row(SPLASH_KV_KEYS, lane, head, token));
+          test::q4::Encoded(values).store(data.q4Row(SPLASH_KV_VALUES, lane, head, token));
+          continue;
+        }
         const uint64_t scale = splash_kv_scale_element(head, place);
         if (quantized) {
           // Scales differ from token to token, so that one read at another
@@ -404,13 +428,24 @@ double checkOutput(const Case &data, const Staging &staging, const std::string &
 }
 
 // The store wrote each staged row to its page: BF16 bit for bit, INT8 within
-// half a step of its row's scale, the head's largest magnitude over 127.
+// half a step of its row's scale, Q4 with the reference's codes and parameters.
 void checkStore(const Case &data, const Staging &staging, const std::string &what) {
   for (uint32_t lane = 0; lane < data.lanes; ++lane)
     for (uint32_t row = 0; row < staging.rows; ++row) {
       const uint32_t token = data.histories[lane] + staging.first + row;
       for (uint32_t head = 0; head < kKvHeads; ++head)
         for (const bool values : {false, true}) {
+          if (data.layout.format == kv::Format::Q4) {
+            const uint32_t tensor = values ? SPLASH_KV_VALUES : SPLASH_KV_KEYS;
+            const auto *input = contents<uint16_t>(values ? staging.values : staging.keys) +
+                                (uint64_t{lane} * kKvHeads + head) * staging.stride * kHeadDimension;
+            std::array<float, kHeadDimension> source;
+            for (uint32_t d = 0; d < kHeadDimension; ++d)
+              source[d] = bf16ToFloat(input[values ? d * staging.stride + row : row * kHeadDimension + d]);
+            require(test::q4::Encoded(source).matches(data.q4Row(tensor, lane, head, token)),
+                    what + ": Q4 codes or parameters differ from the staged row at token " + std::to_string(token));
+            continue;
+          }
           float largest = 0;
           for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension)
             largest = std::max(largest, std::fabs(values ? chunkValue(lane, head, staging.first + row, dimension)
@@ -797,12 +832,234 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
       checkOutput(data, staging, describe(data, "lanes") + " of " + std::to_string(splits) + " splits");
     }
   };
-  constexpr std::array<uint32_t, 9> laneCounts{1, 2, 3, 7, 17, 18, 19, 32, 128};
-  counts(makeCase(backend, format, int8Queries, kWindowed, 3, kLaneRows, {4097, 515, 10000, 0}), laneCounts);
+  // Keep many full pages and a masked tail in the same split.
+  counts(makeCase(backend, format, int8Queries, kWhole, 1, kLaneRows, {4091, 0, 0, 0}), std::array<uint32_t, 1>{1});
+  // 85 of three lanes are as many as a dispatch lists.
+  constexpr std::array<uint32_t, 9> laneCounts{1, 2, 3, 7, 17, 18, 19, 32, SPLASH_ATTENTION_DISPATCH_SPLITS / 3};
+  counts(makeCase(backend, format, int8Queries, kWindowed, 3, kLaneRows, {4097, kWindow + 3, 10000, 0}), laneCounts);
   std::array<uint32_t, kv::kAttentionMaximumSplits> every{};
   std::iota(every.begin(), every.end(), 1U);
   counts(makeCase(backend, format, int8Queries, kWindowed, 1, kLaneRows, {4103, 0, 0, 0}), every);
-  std::cout << "split counts: " << formatLabel(format, int8Queries) << " three lanes and one lane of 1-128 splits PASS\n";
+  std::cout << "split counts: " << formatLabel(format, int8Queries)
+            << " three lanes of 1-85 splits and one lane of 1-128 PASS\n";
+}
+
+// A prompt chunk in parts gives the reference in any number of splits: on GPUs
+// of one to eighty cores, whose counts the plan picks, from the family's on
+// one core (Family::chunkSplits: one, whose split writes the rows itself, or
+// two) to one a page.
+void checkChunkSplits(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  uint32_t chunk = 0;
+  for (const auto &[variant, history, rows] :
+       {std::tuple{kWindowed, 4103U, 1U}, std::tuple{kWhole, 3000U, 5U}, std::tuple{kWhole, 200U, 24U}}) {
+    Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history});
+    if (!data.parts) return;
+    const Staging staging = stage(backend, data, 0, rows, kPageTokens);
+    std::vector<uint32_t> counts;
+    for (const uint32_t cores : {1U, 2U, 3U, 4U, 6U, 8U, 12U, 20U, 40U, 80U}) {
+      data.cores = cores;
+      const ops::AttentionPlan plan = planOf(data, staging, ops::StepKind::Prefill);
+      if (std::find(counts.begin(), counts.end(), plan.sequences()[0].splits) != counts.end()) continue;
+      counts.push_back(plan.sequences()[0].splits);
+      std::memset(staging.output.contents(), 0xff, staging.output.sizeBytes());
+      run(backend, data, staging, plan);
+      checkOutput(data, staging, describe(data, "chunk") + " of " + std::to_string(counts.back()) + " splits");
+    }
+    require(counts.front() == kFamily.chunkSplits[chunk] && counts.size() > 1,
+            "a chunk's split counts do not follow the cores: " + std::to_string(counts.front()) + " on one, of chunk " +
+                std::to_string(chunk));
+    ++chunk;
+  }
+  std::cout << "chunk split counts: " << formatLabel(format, int8Queries) << " on 1 to 80 cores PASS\n";
+}
+
+// A chunk whose sequences read their whole histories in passes of their own
+// numbers (AttentionPlan::Sequence::passes) gives the reference, the sinks of
+// heads of 128 dimensions in the rows its last passes write; and a value rounds
+// to no more than the next BF16 of the one it has in one pass.
+void checkChunkPasses(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  constexpr uint32_t kRows = 24;
+  Case data = makeCase(backend, format, int8Queries, kWhole, 3, kRows, {100, 1100, 3000});
+  if (!data.parts) return;
+  data.cores = 1;
+  const Staging staging = stage(backend, data, 0, kRows, kPageTokens);
+  const auto outputs = [&](uint32_t passPages, const std::array<uint32_t, 3> &passes) {
+    data.passPages = passPages;
+    const ops::AttentionPlan plan = planOf(data, staging, ops::StepKind::Prefill);
+    for (uint32_t lane = 0; lane < data.lanes; ++lane)
+      require(plan.sequences()[lane].passes == passes[lane], "a chunk takes other passes than its history's");
+    std::memset(staging.output.contents(), 0xff, staging.output.sizeBytes());
+    run(backend, data, staging, plan);
+    checkOutput(data, staging, describe(data, "chunk in passes of ") + std::to_string(passPages) + " pages");
+    // The command's rows, short of those its staging holds.
+    const auto *begin = contents<uint16_t>(staging.output);
+    return std::vector<uint16_t>(begin, begin + size_t{data.lanes} * kRows * kQueryHeads * kHeadDimension);
+  };
+  const std::vector<uint16_t> whole = outputs(0, {1, 1, 1}), passes = outputs(16, {1, 2, 5});
+  for (size_t i = 0; i < whole.size(); ++i) {
+    const float value = bf16ToFloat(whole[i]);
+    require(std::fabs(bf16ToFloat(passes[i]) - value) <= ulpBf16(value), "a chunk attends otherwise in passes");
+  }
+  std::cout << "chunk passes: " << formatLabel(format, int8Queries) << " of 16 pages, 1, 2 and 5 PASS\n";
+}
+
+// Writes a history token's key or value (SPLASH_KV_KEYS or SPLASH_KV_VALUES)
+// of one KV head of lane 0: BF16, or INT8 at its largest magnitude over 127.
+void writeToken(const Case &data, uint32_t tensor, uint32_t head, uint32_t token,
+                const std::array<float, kHeadDimension> &row) {
+  const uint32_t id = data.page(0, token), place = token % kPageTokens;
+  if (data.layout.format == kv::Format::Q4) {
+    test::q4::Encoded(row).store(data.q4Row(tensor, 0, head, token));
+    return;
+  }
+  float largest = 1e-30f;
+  for (const float element : row) largest = std::max(largest, std::fabs(element));
+  if (data.layout.format == kv::Format::Int8)
+    data.pool.slab<float>(kLayer, tensor + 1, id)[splash_kv_scale_element(head, place)] = largest / 127;
+  for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
+    const uint64_t at = tensor == SPLASH_KV_KEYS ? splash_kv_key_element(head, place, dimension, kHeadDimension)
+                                                 : data.pool.valueElement(head, place, dimension);
+    if (data.layout.format == kv::Format::Int8)
+      data.pool.slab<int8_t>(kLayer, tensor, id)[at] = int8_t(std::lround(127 * row[dimension] / largest));
+    else
+      data.pool.slab<uint16_t>(kLayer, tensor, id)[at] = floatToBf16(row[dimension]);
+  }
+}
+
+// The references of a chunk's weights (chunk_attention_tile.h), against fp64,
+// in one split and in several. Of the rows that share a part, one query head's
+// of row 1 scores its history's tokens ever higher, by 60 in all, so that its
+// weights pass FP16's range again and again and its reference alone rises; or
+// it scores the first token 14 above the others, which weigh 2^-20 of it and
+// less and make the whole output, that token's value being nothing, so that
+// weights lost under FP16's normal range would show. And no row's bits follow
+// its neighbours: without that head's queries every other output is the same.
+void checkChunkReferences(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  constexpr uint32_t kRows = 5, kHistory = 1500, kRow = 1, kHead = 3;
+  for (const bool rising : {true, false}) {
+    Case data = makeCase(backend, format, int8Queries, kWhole, 1, kRows, {kHistory});
+    if (!data.parts) return;
+    for (uint32_t kvHead = 0; kvHead < kKvHeads; ++kvHead) {
+      std::array<float, kHeadDimension> along{};
+      double squared = 0;
+      for (uint32_t d = 0; d < kHeadDimension; ++d) {
+        along[d] = query(0, kvHead * kGroup + kHead, kRow, d);
+        squared += double(along[d]) * along[d];
+      }
+      for (uint32_t token = 0; token < (rising ? kHistory : 1); ++token) {
+        const double score = rising ? 60.0 * token / kHistory : 14.0;
+        std::array<float, kHeadDimension> key{};
+        for (uint32_t d = 0; d < kHeadDimension; ++d)
+          key[d] = float(score * std::sqrt(double(kHeadDimension)) / squared * along[d]) +
+                   0.2f * unit(seedOf(6, 0, kvHead, token, d));
+        writeToken(data, SPLASH_KV_KEYS, kvHead, token, key);
+      }
+      if (!rising) writeToken(data, SPLASH_KV_VALUES, kvHead, 0, {});
+    }
+    const std::string what = describe(data, rising ? "rising scores" : "a token that outweighs the rest");
+    for (const uint32_t cores : {1U, 16U}) {
+      data.cores = cores;
+      const Staging staging = stage(backend, data, 0, kRows, kPageTokens);
+      const ops::AttentionPlan plan = planOf(data, staging, ops::StepKind::Prefill);
+      require((plan.sequences()[0].splits == 1) == (cores == 1), what + ": a chunk does not split as its cores ask");
+      const auto outputs = [&] {
+        run(backend, data, staging, plan);
+        const auto *begin = contents<uint16_t>(staging.output);
+        return std::vector<uint16_t>(begin, begin + staging.output.sizeBytes() / 2);
+      };
+      const std::vector<uint16_t> whole = outputs();
+      const double largest = checkOutput(data, staging, what);
+      for (uint32_t kvHead = 0; kvHead < kKvHeads; ++kvHead)
+        for (uint32_t d = 0; d < kHeadDimension; ++d)
+          contents<uint16_t>(staging.queries)[staging.queryIndex(0, kvHead * kGroup + kHead, kRow, d)] = 0;
+      const std::vector<uint16_t> without = outputs();
+      for (uint32_t row = 0; row < kRows; ++row)
+        for (uint32_t head = 0; head < kQueryHeads; ++head)
+          for (uint32_t d = 0; d < kHeadDimension; ++d) {
+            const uint64_t at = staging.outputIndex(0, head, row, d);
+            require((row == kRow && head % kGroup == kHead) || whole[at] == without[at],
+                    what + ": a row's bits follow another row's scores");
+          }
+      std::cout << what << " in " << plan.sequences()[0].splits << " splits: largest error " << largest
+                << " of its bound PASS\n";
+    }
+  }
+}
+
+// The window's edges, to the key: each row of a lane whose windows begin
+// inside its history, across a page's end, finds the first key of its window
+// 14 above every other score of one query head of the first KV head's, so
+// that the row's output there is that key's value; and the key before its
+// window as far above those of a query head of the second KV head's, of
+// which the output holds nothing. A window one key short loses the first and
+// one key long takes the second, either by nearly the whole of a value. A
+// prompt chunk, each row's window its own within a tile or a part, and a
+// verify lane.
+void checkWindowEdges(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  constexpr uint32_t kHead = 3;
+  for (const bool verify : {false, true}) {
+    const uint32_t rows = verify ? kLaneRows : 21, history = kWindow + (verify ? 60 : 53);
+    const Case data = makeCase(backend, format, int8Queries, kWindowed, 1, rows, {history});
+    for (uint32_t row = 0; row < rows; ++row)
+      for (const uint32_t kvHead : {0U, 1U}) {
+        // The first key of the row's window, and the key before it.
+        const uint32_t token = history + row - kWindow - kvHead;
+        std::array<float, kHeadDimension> along{}, key{};
+        double squared = 0;
+        for (uint32_t d = 0; d < kHeadDimension; ++d) {
+          along[d] = query(0, kvHead * kGroup + kHead, row, d);
+          squared += double(along[d]) * along[d];
+        }
+        for (uint32_t d = 0; d < kHeadDimension; ++d)
+          key[d] = float(14.0 * std::sqrt(double(kHeadDimension)) / squared * along[d]) +
+                   0.2f * unit(seedOf(6, 0, kvHead, token, d));
+        writeToken(data, SPLASH_KV_KEYS, kvHead, token, key);
+      }
+    const Staging staging = stage(backend, data, 0, rows, kPageTokens);
+    const ops::StepKind step = verify ? ops::StepKind::Decode : ops::StepKind::Prefill;
+    run(backend, data, staging, planOf(data, staging, step), {}, step);
+    const std::string what = describe(data, verify ? "verify with keys at its windows' edges"
+                                                   : "prefill with keys at its windows' edges");
+    const double largest = checkOutput(data, staging, what);
+    std::cout << what << ": largest error " << largest << " of its bound PASS\n";
+  }
+}
+
+// A gated reduce multiplies each attention row by the sigmoid of its query
+// head's gate in its packed row: under gates of its own, each output is the
+// row under gates of +inf, its attention row, times its gate's sigmoid, within
+// a bf16 step. A decode step's lanes, whose reduce gates them, and a prompt
+// chunk, which gates the rows of a sequence of one split in its split (on one
+// core) and another's in its reduce.
+void checkGatedRows(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::StepKind step,
+                    uint32_t cores) {
+  const bool verify = step == ops::StepKind::Decode;
+  const uint32_t lanes = verify ? 3 : 1, rows = verify ? kLaneRows : 24;
+  Case data = makeCase(backend, format, int8Queries, kWhole, lanes, rows,
+                       verify ? std::vector<uint32_t>{0, 300, 3000} : std::vector<uint32_t>{3000});
+  data.cores = cores;
+  const Staging staging = stage(backend, data, 0, rows, kPageTokens);
+  const ops::AttentionPlan plan = planOf(data, staging, step);
+  const auto outputs = [&] {
+    run(backend, data, staging, plan, {}, step);
+    const auto *begin = contents<uint16_t>(staging.output);
+    return std::vector<uint16_t>(begin, begin + size_t{lanes} * rows * kQueryHeads * kHeadDimension);
+  };
+  const std::vector<uint16_t> open = outputs();
+  setGates(staging, lanes);
+  const std::vector<uint16_t> gated = outputs();
+  for (uint32_t row = 0; row < lanes * rows; ++row)
+    for (uint32_t head = 0; head < kQueryHeads; ++head)
+      for (uint32_t d = 0; d < kHeadDimension; ++d) {
+        const double gate = bf16ToFloat(contents<uint16_t>(staging.packed)[staging.gateIndex(0, head, row, d)]);
+        const uint64_t at = staging.outputIndex(0, head, row, d);
+        const double product = double(bf16ToFloat(open[at])) / (1 + std::exp(-gate));
+        require(std::fabs(bf16ToFloat(gated[at]) - product) <= ulpBf16(float(product)),
+                "a gated row is not its attention row times its gate's sigmoid");
+      }
+  std::cout << "gated rows: " << formatLabel(format, int8Queries)
+            << (verify ? " lanes" : " of a chunk in " + std::to_string(plan.sequences()[0].splits) + " splits")
+            << " PASS\n";
 }
 
 // Where every row's window holds its whole history, the window changes
@@ -886,6 +1143,20 @@ void checkPlans(metal::MetalBackend &backend) {
     return ops::PagedAttention::plan(sequence, heads, of, ops::kApple10Attention, off,
                                      ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, heads, of), variant);
   };
+  if (kKvHeads == 2) {
+    rejects([&] { (void)planOf(8, 0, kQueryHeads, layoutOf(kv::Format::Q4), kWindowed); },
+            "no windowed attention", "a Q4-only page was read as a BF16 window");
+    auto mixed = model::MuseGlimmerLayout{}.kvLayout();
+    mixed.format = kv::Format::Q4;
+    for (uint32_t rows : {8U, 257U}) {
+      const auto full = planOf(rows, 8192, kQueryHeads, mixed, kWhole);
+      const auto window = planOf(rows, 8192, kQueryHeads, mixed, kWindowed);
+      require(full.layout.format == kv::Format::Q4 && window.layout.format == kv::Format::BFloat16 &&
+                  full.splitPipeline().starts_with("attention_q4_") &&
+                  window.splitPipeline().starts_with("attention_bf16_"),
+              "mixed KV selected the wrong full or windowed attention");
+    }
+  }
   const auto splitsAfter = [&](uint32_t rows, uint32_t history, ops::AttentionVariant variant) {
     return planOf(rows, history, kQueryHeads, layout, variant).sequences()[0].splits;
   };
@@ -1054,6 +1325,33 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
           }
       }
     }
+  // The Q4 projection packs the same normalized BF16 keys and untouched values that we just
+  // checked against fp64. Check every code and both group parameters, across page boundaries.
+  if (kKvHeads == 2 && !rotated && !int8) {
+    const auto q4 = layoutOf(kv::Format::Q4);
+    HostKvExtents compressed(backend, q4, spread.extentPages, spread.extents);
+    for (uint32_t lane = 0; lane < lanes; ++lane) compressed.writeTable(pageIds[lane], tables[lane]);
+    metal::CommandGraph encoded;
+    const auto q4Queries = zeroed(backend, queries.sizeBytes());
+    ops::PagedAttention::addProjection(encoded, packed, queryNorm, keyNorm, {}, {}, q4Queries, compressed.layer(0),
+                                       ops::laneTable({tables}), sequences, {layoutRows, lanes * rows}, kQueryHeads,
+                                       q4, variant);
+    static_cast<void>(backend.submitCommandAsync(encoded.dispatches()).wait());
+    require(!std::memcmp(queries.contents(), q4Queries.contents(), queries.sizeBytes()), "Q4 changed the queries");
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t token = sequences[lane].committed_tokens + row;
+        for (uint32_t head = 0; head < kKvHeads; ++head)
+          for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES}) {
+            std::array<float, kHeadDimension> source;
+            for (uint32_t d = 0; d < kHeadDimension; ++d)
+              source[d] = float(stored(lane, row, tensor == SPLASH_KV_VALUES, head, d).first);
+            const auto dest =
+                test::q4::row(compressed, 0, tensor, pageIds[lane][token / kPageTokens], head, token % kPageTokens);
+            require(test::q4::Encoded(source).matches(dest), "Q4 projection differs from packing the BF16 projection");
+          }
+      }
+  }
   std::cout << "attention prepare: " << kv::formatName(format) << (rotated ? " RoPE 64" : " NoPE")
             << (verify ? " lanes" : " chunk") << (float32 ? " f32" : " bf16") << " norms PASS\n";
 }
@@ -1161,6 +1459,43 @@ void checkOutputRows(metal::MetalBackend &backend) {
   std::cout << "ungated output rows: every row, last rows and Table16 of a chunk and of lanes PASS\n";
 }
 
+// Scale rounding, a subnormal scale, signed constants, nearest-even ties and invalid
+// groups, in K and transposed V. The store alone runs so NaNs cannot reach the attention.
+void checkQ4Edges(metal::MetalBackend &backend) {
+  constexpr uint32_t rows = 8;
+  const Case data = makeCase(backend, kv::Format::Q4, false, kWhole, 1, rows, {29});
+  const Staging staging = stage(backend, data, 0, rows, kPageTokens);
+  for (uint32_t row = 0; row < rows; ++row)
+    for (uint32_t head = 0; head < kKvHeads; ++head)
+      for (uint32_t d = 0; d < kHeadDimension; ++d) {
+        const uint32_t i = d % test::q4::kGroup;
+        const auto value = [&](uint32_t group) -> float {
+          switch (group % 8) {
+          case 0: return row % 2 ? -0.0f : 0.0f;
+          case 1: return -1.5f;
+          case 2: return 3;
+          case 3: return i == 0 ? -182 : i == 1 ? 0.87109375f : 0;
+          case 4: return i == 1 ? 0x1.2cp-19f : 0;
+          case 5: return i == 0 ? INFINITY : 0;
+          case 6: return i == 31 ? NAN : 0;
+          default: {
+            constexpr std::array<float, rows> scales{3, 5, 7, 11, 13, 0.375f, 0x1.8p-11f, 0x1.4p-18f};
+            return scales[row] * (i == 0 ? -8.0f : i == 1 ? 7.0f : float((i - 2) % 15) - 7.5f);
+          }
+          }
+        };
+        const uint32_t group = (head * kHeadDimension + d) / test::q4::kGroup;
+        contents<uint16_t>(staging.keys)[(head * kPageTokens + row) * kHeadDimension + d] = floatToBf16(value(group));
+        contents<uint16_t>(staging.values)[(head * kHeadDimension + d) * kPageTokens + row] = floatToBf16(value(7 - group));
+      }
+  metal::CommandGraph graph;
+  test::addStagedStore(graph, data.layer, staging.keys, staging.values, data.tables, sequencesOf(data, staging),
+                        {staging.layout, rows}, data.layout);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  checkStore(data, staging, "Q4 groups");
+  std::cout << "Q4 KV store and rounding edges PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1169,6 +1504,19 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     checkPlans(backend);
     checkRopeTables(backend);
+    if (kKvHeads == 2) {
+      constexpr auto q4 = kv::Format::Q4;
+      checkQ4Edges(backend);
+      checkPrefill(backend, q4, false, kWhole, 31, 517, {129});
+      checkPrefill(backend, q4, false, kWhole, 8191, 35, {17});
+      checkVerify(backend, q4, false, kWhole, std::array<uint32_t, 4>{0, 31, 1000, 4097});
+      checkTreeVerify(backend, q4, false, kWhole, std::array<uint32_t, 4>{0, 31, 1000, 2047});
+      checkRaggedTreeVerify(backend, q4, false, kWhole, {1000, 31, 40, 2, 3, 2047, 11, 0});
+      checkChunkPasses(backend, q4, false);
+      checkChunkReferences(backend, q4, false);
+      checkGatedRows(backend, q4, false, ops::StepKind::Decode, 16);
+      for (const uint32_t cores : {1U, 16U}) checkGatedRows(backend, q4, false, ops::StepKind::Prefill, cores);
+    }
     for (const bool rotated : {true, false})
       for (const bool float32 : test::familyNorms(kGeometry))
         for (const bool verify : {false, true})
@@ -1188,6 +1536,10 @@ int main(int argc, char **argv) {
       for (const uint32_t history : {31U, 32U, 511U, 512U, 513U, 544U})
         for (const uint32_t rows : {1U, 8U, 33U})
           checkPrefill(backend, format, int8Queries, kWindowed, history, rows);
+      // A short, unaligned split beyond the window catches premature
+      // reuse of PV weights on Apple10 without shader validation.
+      for (uint32_t repeat = 0; repeat < (format == kv::Format::BFloat16 ? 4u : 1u); ++repeat)
+        checkPrefill(backend, format, int8Queries, kWindowed, 4130, 35, {17});
       checkPrefill(backend, format, int8Queries, kWindowed, 4103, 2048, {509});
       checkPrefill(backend, format, int8Queries, kWindowed, 700, 1057, {31, 512});
       checkPrefill(backend, format, int8Queries, kWindowed, 505, 13, {1, 3});

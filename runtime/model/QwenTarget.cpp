@@ -254,12 +254,16 @@ ops::LaneTable QwenTarget::addPrefillHistories(PrefillStep &step, uint32_t layer
   for (size_t index = 0; index < step.sequences.size(); ++index) {
     const QwenTargetPrefillSequence &sequence = step.sequences[index];
     const uint32_t firstPage = sequence.chunk.committed_tokens / kv::kPageTokens;
+    // Only a single chunk's lists cover the whole command. A later
+    // chunk could attend to other blocks of this layer.
+    const ops::AttentionBlocks lists = blocks.empty() ? ops::AttentionBlocks{} : blocks[index];
+    const uint32_t count = step.singleStep && lists.stride ? kv::attentionLists(sequence.rows) : 0;
     const PrefillKv history =
         step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
                              kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
-                             {(*pageTables)[index], step.kvLayers[layer]});
+                             {(*pageTables)[index], step.kvLayers[layer]}, lists, count);
     const ops::SgfField *sgf = sequence.sgfField;
-    histories[index] = {history.kv, blocks.empty() ? ops::AttentionBlocks{} : blocks[index],
+    histories[index] = {history.kv, lists,
                         sgf ? sgf->wellBiasBuffer() : metal::MetalBuffer{},
                         sgf ? sgf->wellBiasStride() : 0u};
     tables.push_back(history.table);
