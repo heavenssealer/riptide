@@ -136,7 +136,7 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
 #pragma unroll
   for (uint f = 0; f < Fragments; ++f) acc[f][0] = acc[f][1] = float2(0);
   Eight<W> next[2];
-  load(first, next);
+  if (first < last) load(first, next);
   for (uint step = first; step < last; ++step) {
     const auto b0 = next[0].values(), b1 = next[1].values();
     if (step + 1 < last) load(step + 1, next);
@@ -209,6 +209,9 @@ GGUF_FLOAT_KERNEL(gguf_float_bf16_f32, bfloat, float)
         sg, lane, parts);                                                                                      \
   }
 GGUF_FLOAT_FEW_KERNEL(gguf_float_few_bf16_bf16, bfloat, bfloat)
+GGUF_FLOAT_FEW_KERNEL(gguf_float_few_bf16_f32, bfloat, float)
+GGUF_FLOAT_FEW_KERNEL(gguf_float_few_f32_bf16, float, bfloat)
+GGUF_FLOAT_FEW_KERNEL(gguf_float_few_f32_f32, float, float)
 #undef GGUF_FLOAT_FEW_KERNEL
 // A quantized format's rows into fp32 (the MoE router's scores), by its kQuantFormats token: gguf_float_<token>_f32.
 #define GGUF_FLOAT_NATIVE(f, F) GGUF_FLOAT_KERNEL(gguf_float_##f##_f32, Native<F>, float)

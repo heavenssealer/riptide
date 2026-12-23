@@ -35,8 +35,8 @@ class Qwen4MtpDraft final {
 public:
   // Private 1-layer BF16 KV ring capacity per lane (2048 tokens = 4 MiB/lane).
   static constexpr uint32_t kRingTokens = 2048;
-  // Max rows processed in one batched catch-up ingest pass.
-  static constexpr uint32_t kMaxIngestRows = 64;
+  // Max rows processed in one batched catch-up ingest pass (rows * 4 <= 128 keeps ehProj within decode linear bounds).
+  static constexpr uint32_t kMaxIngestRows = 32;
 
   // Env mode for SPLASH_MTP_DRAFT:
   //   Disabled ("0"/"off"), Auto (default / "1"/"auto"), Force ("force"/"always").
@@ -180,6 +180,8 @@ private:
     metal::MetalBuffer lowSums;     // f32 sums
     metal::MetalBuffer gate;        // bf16[kMaxIngestRows, 4 * hidden]
     metal::MetalBuffer weights;     // f32[kMaxIngestRows, 4]
+    metal::MetalBuffer hyperNormPartials; // f32 partials for streams hyper-norm
+    metal::MetalBuffer hyperNormCounters; // u32 counters for streams hyper-norm
     metal::MetalBuffer mixed;       // bf16[kMaxIngestRows, hidden]
     metal::MetalBuffer qkv;         // bf16[kMaxIngestRows, packedFullWidth]
     metal::MetalBuffer queries;     // bf16[kMaxIngestRows, attentionWidth]

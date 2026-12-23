@@ -813,14 +813,18 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
       const char *v = std::getenv("SPLASH_Q4K_NF4");
       return !v || std::string_view(v) != "0";
     }();
+    static const bool af4Nf4 = [] {
+      const char *v = std::getenv("SPLASH_AF4_NF4");
+      return !v || std::string_view(v) != "0";
+    }();
     const bool useQ4kuFast = q4kNf4 && u.uniformQ4K && lanes <= 4;
-    const bool useQ4kNf4 = q4kNf4 && !u.uniformQ4K && lanes == 1 && u.formatId == GGUF_FMT_Q4K;
-    const bool useAf4Nf4 = q4kNf4 && lanes == 1 && u.formatId == GGUF_FMT_AF4G64;
+    const bool useQ4kNf4 = q4kNf4 && !u.uniformQ4K && lanes == 1 && u.formatId == GGUF_FMT_Q4K && u.outputSize >= 8192;
+    const bool useAf4Nf4 = af4Nf4 && lanes <= 4 && u.formatId == GGUF_FMT_AF4G64;
     const std::string name = useQ4kuFast ? std::string("gguf_decode_sgf_q4ku") + suffix + "_gu_nf4"
                              : useQ4kNf4 ? "gguf_decode_sgf_q4k_l1_gu_nf4"
-                             : useAf4Nf4 ? "gguf_decode_sgf_af4g64_l1_gu_nf4"
+                             : useAf4Nf4 ? std::string("gguf_decode_sgf_af4g64") + suffix + "_gu_nf4"
                                          : prefix + u.name() + suffix + "_gu";
-    const uint32_t threads = (useQ4kNf4 || useAf4Nf4 || (useQ4kuFast && lanes == 1)) ? 64u : GGUF_REGISTER_THREADS;
+    const uint32_t threads = (lanes == 1 && (useQ4kNf4 || useAf4Nf4 || useQ4kuFast)) ? 64u : GGUF_REGISTER_THREADS;
     graph.add(name,
               {b.scratch.input, b.scratch.sums, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta,
                b.output, partials, counters},
@@ -839,16 +843,25 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
         const char *v = std::getenv("SPLASH_Q4K_NF4");
         return !v || std::string_view(v) != "0";
       }();
+      static const bool af4Nf4 = [] {
+        const char *v = std::getenv("SPLASH_AF4_NF4");
+        return !v || std::string_view(v) != "0";
+      }();
       const bool useQ4kuFast = q4kNf4 && epilogue == 'a' && s.uniformQ4K && lanes <= 4;
-      const bool useNf4 = !useQ4kuFast && lanes == 1 && epilogue == 'a' &&
-                          ((q4kNf4 && (s.formatId == GGUF_FMT_Q4K || s.formatId == GGUF_FMT_AF4G64)) ||
-                           ((s.formatId == GGUF_FMT_Q6K || (q80Nf4 && s.formatId == GGUF_FMT_Q80)) &&
-                            plan.destination() == FloatOutput::Float32 && s.outputSize >= 32768));
+      const bool useAf4Fast = af4Nf4 && epilogue == 'a' && s.formatId == GGUF_FMT_AF4G64 && lanes <= 4;
+      // On Apple7 (32 cores), 64-thread NF=4 with threadgroup coefs wins on large grids
+      // (LM heads >= 32K cols, >100 TGs/core) by halving Table16F reads, whereas 128-thread
+      // 4-SG/TG regular decode saturates narrow grids (e.g. Qwen4 2048-8192 cols) better.
+      const bool useLargeNf4 =
+          !useQ4kuFast && !useAf4Fast && lanes == 1 && epilogue == 'a' && s.outputSize >= 32768 &&
+          ((q4kNf4 && (s.formatId == GGUF_FMT_Q4K || s.formatId == GGUF_FMT_Q6K)) ||
+           (q80Nf4 && s.formatId == GGUF_FMT_Q80));
       const std::string name =
-          useQ4kuFast ? kernelInstance(std::string("gguf_decode_sgf_q4ku") + suffix + "_a_nf4", plan.destination())
-          : useNf4    ? kernelInstance(prefix + s.name() + "_l1_a_nf4", plan.destination())
-                      : kernelInstance(prefix + s.name() + suffix + "_" + epilogue, plan.destination());
-      const uint32_t threads = (useNf4 || (useQ4kuFast && lanes == 1)) ? 64u : GGUF_REGISTER_THREADS;
+          useQ4kuFast   ? kernelInstance(std::string("gguf_decode_sgf_q4ku") + suffix + "_a_nf4", plan.destination())
+          : useAf4Fast  ? kernelInstance(std::string("gguf_decode_sgf_af4g64") + suffix + "_a_nf4", plan.destination())
+          : useLargeNf4 ? kernelInstance(prefix + s.name() + "_l1_a_nf4", plan.destination())
+                        : kernelInstance(prefix + s.name() + suffix + "_" + epilogue, plan.destination());
+      const uint32_t threads = (lanes == 1 && (useLargeNf4 || useAf4Fast || useQ4kuFast)) ? 64u : GGUF_REGISTER_THREADS;
       graph.add(name,
                 {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
                 GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
@@ -880,15 +893,17 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
         const char *v = std::getenv("SPLASH_Q4K_NF4");
         return !v || std::string_view(v) != "0";
       }();
+      static const bool af4Nf4 = [] {
+        const char *v = std::getenv("SPLASH_AF4_NF4");
+        return !v || std::string_view(v) != "0";
+      }();
       const bool useQ4kuFast = q4kNf4 && segments.front().uniformQ4K && lanes <= 4;
-      const bool useNf4Fused =
-          !useQ4kuFast && q4kNf4 && lanes == 1 &&
-          (segments.front().formatId == GGUF_FMT_Q4K || segments.front().formatId == GGUF_FMT_AF4G64);
+      const bool useAf4Fast = af4Nf4 && segments.front().formatId == GGUF_FMT_AF4G64 && lanes <= 4;
       const std::string name =
-          useQ4kuFast   ? std::string("gguf_decode_sgf_q4ku") + suffix + "_fused_nf4"
-          : useNf4Fused ? prefix + segments.front().name() + "_l1_fused_nf4"
-                        : prefix + segments.front().name() + suffix + "_fused";
-      const uint32_t threads = (useNf4Fused || (useQ4kuFast && lanes == 1)) ? 64u : GGUF_REGISTER_THREADS;
+          useQ4kuFast  ? std::string("gguf_decode_sgf_q4ku") + suffix + "_fused_nf4"
+          : useAf4Fast ? std::string("gguf_decode_sgf_af4g64") + suffix + "_fused_nf4"
+                       : prefix + segments.front().name() + suffix + "_fused";
+      const uint32_t threads = (lanes == 1 && (useAf4Fast || useQ4kuFast)) ? 64u : GGUF_REGISTER_THREADS;
       graph.add(name, std::move(bindings), params, {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1},
                 {threads, 1, 1});
       return;
@@ -1148,8 +1163,10 @@ bool Linear::takesHyperLowTable16F(const LinearPlan &plan, const Projection &p) 
     const char *v = std::getenv("SPLASH_Q80_LT16F");
     return !v || std::string_view(v) != "0";
   }();
-  return c.tile == LinearTile::GgufRegister && c.fp32Table && tableTiles(plan.workload().rows) == 1 &&
+  const uint32_t lanes = tableTiles(plan.workload().rows);
+  return c.tile == LinearTile::GgufRegister && c.fp32Table && lanes >= 1 && lanes <= 4 &&
          plan.destination() == FloatOutput::BFloat16 && !p.rotation && segments.size() == 1 &&
+         !segments.front().uniformQ4K &&
          (segments.front().formatId == GGUF_FMT_Q4K || segments.front().formatId == GGUF_FMT_Q6K ||
           (q80Lt16f && segments.front().formatId == GGUF_FMT_Q80)) &&
          plan.workload().matrix.outputSize % GGUF_TABLE16_SPAN_INPUTS == 0;
@@ -1161,12 +1178,14 @@ void Linear::addHyperLowTable16F(metal::CommandGraph &graph, LinearBuffers b, co
   const LinearWorkload w = plan.workload();
   const LinearConfig config = plan.configuration();
   const auto [n, k] = w.matrix;
+  const uint32_t lanes = tableTiles(w.rows);
   const QuantizedSegment &s = p.blocks().segments.front();
   if (b.prepared.layout != LinearInput::Table16F || !b.prepared.source.sameView(b.input))
-    graph.add("decode_linear_gguf_prepare_f", {b.input, b.scratch.input, b.scratch.sums}, k, {k / 32, 1, 1},
+    graph.add("decode_linear_gguf_prepare_f", {b.input, b.scratch.input, b.scratch.sums}, k, {k / 32, lanes, 1},
               {128, 1, 1});
   const auto [partials, counters] = splitScratch(b, config.splits);
-  graph.add(std::string("gguf_decode_sgf_") + s.name() + "_l1_lt16f",
+  const std::string suffix = "_l" + std::to_string(lanes) + "_lt16f";
+  graph.add(std::string("gguf_decode_sgf_") + s.name() + suffix,
             {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, std::move(outTable), partials, counters,
              std::move(outSums)},
             GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
@@ -1249,9 +1268,15 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
            projections[first + count].plan == lead.plan)
       ++count;
     const bool accelerator = lead.plan.tile == FloatTile::NeuralAccelerator;
+    static const bool floatFewOpt = [] {
+      const char *v = std::getenv("SPLASH_FLOAT_FEW");
+      return !v || std::string_view(v) != "0";
+    }();
+    const bool fewRows =
+        floatFewOpt && !accelerator && rows <= GGUF_FLOAT_FEW_ROWS && !lead.weights->quantizedRows();
     const uint32_t columns = accelerator ? GGUF_FLOAT_NA_COLUMNS : GGUF_FLOAT_COLUMNS,
-                   tileRows = accelerator ? GGUF_FLOAT_NA_ROWS : GGUF_FLOAT_ROWS;
-    GgufFloatParams params{rows, k, {}, {}, {}, lead.plan.rowsFirst};
+                   tileRows = accelerator ? GGUF_FLOAT_NA_ROWS : fewRows ? GGUF_FLOAT_FEW_ROWS : GGUF_FLOAT_ROWS;
+    GgufFloatParams params{rows, k, {}, {}, {}, fewRows ? 0u : static_cast<uint32_t>(lead.plan.rowsFirst)};
     metal::BufferList bindings{input};
     uint32_t tiles = 0;
     for (uint32_t slot = 0; slot < GGUF_FLOAT_PROJECTIONS; ++slot) {
@@ -1264,11 +1289,16 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
       tiles += (p.weights->outputSize + columns - 1) / columns;
     }
     const uint32_t rowTiles = (rows + tileRows - 1) / tileRows;
-    graph.add(std::string(accelerator ? "gguf_float_na_" : "gguf_float_") + lead.weights->name() + "_" +
+    const char *prefix = accelerator ? "gguf_float_na_" : fewRows ? "gguf_float_few_" : "gguf_float_";
+    const uint32_t threads = accelerator ? GGUF_FLOAT_NA_THREADS
+                             : fewRows   ? (32u * GGUF_FLOAT_FEW_SPLITS)
+                                         : GGUF_FLOAT_THREADS;
+    graph.add(std::string(prefix) + lead.weights->name() + "_" +
                   (type == FloatOutput::Float32 ? "f32" : "bf16"),
               std::move(bindings), params,
-              lead.plan.rowsFirst ? metal::DispatchSize{rowTiles, tiles, 1} : metal::DispatchSize{tiles, rowTiles, 1},
-              {accelerator ? GGUF_FLOAT_NA_THREADS : GGUF_FLOAT_THREADS, 1, 1});
+              (!fewRows && lead.plan.rowsFirst) ? metal::DispatchSize{rowTiles, tiles, 1}
+                                                : metal::DispatchSize{tiles, rowTiles, 1},
+              {threads, 1, 1});
     first += count;
   }
 }

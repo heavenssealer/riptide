@@ -698,28 +698,34 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         });
     split_release(counter, tid);
   }
-  if constexpr (Ep == EpHyperLow && F32 && L == 1) {
-    // Fuse hyper_connection_low_table16f into the down projection: all 4 simdgroups
-    // cover one full 64-column Table16F span across 8 rows; transpose in `coefs` (>= 1 KB).
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup bfloat *span_buf = reinterpret_cast<threadgroup bfloat *>(coefs);
-#pragma unroll
-    for (uint nf = 0; nf < 2; ++nf) {
-      const uint col = sg * 16 + nf * 8 + fm;
-      span_buf[fn * 64 + col] =
-          bfloat(splash_silu(float(bfloat(acc[0][nf].x)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS)));
-      span_buf[(fn + 1) * 64 + col] =
-          bfloat(splash_silu(float(bfloat(acc[0][nf].y)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS)));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (Ep == EpHyperLow && F32) {
+    // Fuse hyper_connection_low_table16f into the down projection for L = 1..4: all 4 simdgroups
+    // cover one full 64-column Table16F span across 8 rows per lane; transpose in `coefs` (>= 1 KB).
     device float *out_table = reinterpret_cast<device float *>(out);
     device float *out_sums = reinterpret_cast<device float *>(const_cast<device bfloat *>(aux));
     const uint span = (p.out_offset + tg.x * GGUF_TILE_COLUMNS) / GGUF_TABLE16_SPAN_INPUTS;
-    const uint r0 = sg * 2, r1 = sg * 2 + 1;
-    gguf_sg::write_input(out_table, out_sums, p.out_stride, span, r0, lane,
-                         span_buf[r0 * 64 + 2 * lane], span_buf[r0 * 64 + 2 * lane + 1]);
-    gguf_sg::write_input(out_table, out_sums, p.out_stride, span, r1, lane,
-                         span_buf[r1 * 64 + 2 * lane], span_buf[r1 * 64 + 2 * lane + 1]);
+    const ulong outTileSums = table16_sums_per_tile(p.out_stride);
+    threadgroup bfloat *span_buf = reinterpret_cast<threadgroup bfloat *>(coefs);
+#pragma unroll
+    for (uint r = 0; r < L; ++r) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint nf = 0; nf < 2; ++nf) {
+        const uint col = sg * 16 + nf * 8 + fm;
+        span_buf[fn * 64 + col] =
+            bfloat(splash_silu(float(bfloat(acc[r][nf].x)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS)));
+        span_buf[(fn + 1) * 64 + col] =
+            bfloat(splash_silu(float(bfloat(acc[r][nf].y)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS)));
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint r0 = sg * 2, r1 = sg * 2 + 1;
+      device float *rt = out_table + ulong(r) * p.out_stride * 8;
+      device float *rs = out_sums + ulong(r) * outTileSums;
+      gguf_sg::write_input(rt, rs, p.out_stride, span, r0, lane,
+                           span_buf[r0 * 64 + 2 * lane], span_buf[r0 * 64 + 2 * lane + 1]);
+      gguf_sg::write_input(rt, rs, p.out_stride, span, r1, lane,
+                           span_buf[r1 * 64 + 2 * lane], span_buf[r1 * 64 + 2 * lane + 1]);
+    }
     return;
   }
 #pragma unroll
@@ -1127,12 +1133,18 @@ GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
 #define GGUF_SGF_FORMAT(F, f) GGUF_SGF_LANES(gguf_sg::F32Format<F>::type, f)
 QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
 GGUF_SGF_FORMAT(FmtQ4KUniform, q4ku)
-// Fused hyper_connection_low_table16f epilogue for Q4_K / Q6_K / Q8_0 down projections (L=1):
+// Fused hyper_connection_low_table16f epilogue for Q4_K / Q6_K / Q8_0 down projections (L=1..4):
 // writes silu(bf16(v) / 4) directly into Table16F (out) and sums (aux), eliminating 81 dispatches/cycle.
-GGUF_SGF_KERNEL(gguf_decode_sgf_q4k_l1_lt16f, gguf_sg::F32Format<FmtQ4K>::type, 1, EpHyperLow, float)
+#define GGUF_SGF_LT16F_ALL(FmtName, F)                                                                          \
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##FmtName##_l1_lt16f, F, 1, EpHyperLow, float)                                \
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##FmtName##_l2_lt16f, F, 2, EpHyperLow, float)                                \
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##FmtName##_l3_lt16f, F, 3, EpHyperLow, float)                                \
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##FmtName##_l4_lt16f, F, 4, EpHyperLow, float)
+GGUF_SGF_LT16F_ALL(q4k, gguf_sg::F32Format<FmtQ4K>::type)
+GGUF_SGF_LT16F_ALL(q6k, gguf_sg::F32Format<FmtQ6K>::type)
+GGUF_SGF_LT16F_ALL(q80, gguf_sg::F32Format<FmtQ80>::type)
 GGUF_SGF_KERNEL(gguf_decode_sgf_q4ku_l1_lt16f, gguf_sg::F32Format<FmtQ4KUniform>::type, 1, EpHyperLow, float)
-GGUF_SGF_KERNEL(gguf_decode_sgf_q6k_l1_lt16f, gguf_sg::F32Format<FmtQ6K>::type, 1, EpHyperLow, float)
-GGUF_SGF_KERNEL(gguf_decode_sgf_q80_l1_lt16f, gguf_sg::F32Format<FmtQ80>::type, 1, EpHyperLow, float)
+#undef GGUF_SGF_LT16F_ALL
 
 // Apple7/8 32-column-per-simdgroup (NF=4, 2 simdgroups = 64 threads/TG = 64 cols/TG) F32 decode:
 // halves Table16F activation & seed/sum reads per weight, eliminates 2x redundant Meta loads (32 lanes = 32 cols),
@@ -2107,6 +2119,227 @@ inline void decode_af4g64_nf4_gu_f32(device const float *table, device const flo
     out[ulong(fn + 1) * stride + column] = Out(up.y * splash_silu(gate.y));
   }
 }
+// L=2..4 zero-TGEM, zero-barrier AF4G64 (128 threads = 4 SGs x 16 cols = 64 cols/TG).
+template <class Out, uint L>
+inline void decode_af4g64_ln_f32(device const float *table, device const float *sums,
+                                 device uchar *w0, device uchar *meta,
+                                 device Out *out, device coherent(device) float *partials,
+                                 device atomic_uint *counters, const GgufDecodeParams p,
+                                 uint2 tg, uint tid, uint sg, uint lane,
+                                 threadgroup uint *arrival) {
+  constexpr uint NC = 16;
+  const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
+  const ulong tileSums = table16_sums_per_tile(K);
+  const uint units = spans / 4;
+  const uint s0 = (tg.y * units / splits) * 4, s1 = ((tg.y + 1) * units / splits) * 4;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint fm = l.fm, fn = l.fn, c = fn / 2;
+  const uint base = tg.x * GGUF_TILE_COLUMNS + sg * NC;
+  const uint plane_tile = base / QUANT_TILE_ROWS, plane_row = base % QUANT_TILE_ROWS;
+
+  const ulong at0 = (ulong(plane_tile) * groups + 2 * s0) * QUANT_TILE_ROWS + plane_row + fm;
+  device uchar *p0 = w0 + at0 * FmtAF4G64::P0 + c * 4;
+  device uchar *mp = meta + ((ulong(plane_tile) * spans + s0) * QUANT_TILE_ROWS + plane_row + fm) * 4;
+  device const vec<float, 8> *xt =
+      reinterpret_cast<device const vec<float, 8> *>(table + ulong(s0) * GGUF_TABLE16_SPAN_VALUES) + (fm * 4 + c);
+  device const float *s32 = sums + table16_sums32_offset(K) + ulong(s0) * GGUF_TABLE16_SPAN_SUMS + fn;
+
+  float2 acc[L][2];
+#pragma unroll
+  for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0.0f);
+
+  for (uint s = s0; s < s1; ++s) {
+    float2 dot[L][2];
+#pragma unroll
+    for (uint r = 0; r < L; ++r) dot[r][0] = dot[r][1] = float2(0.0f);
+#pragma unroll
+    for (uint q = 0; q < 2; ++q) {
+      const ulong q_off = ulong(q) * QUANT_TILE_ROWS * FmtAF4G64::P0;
+      const uint ch0 = *(device const uint *)(p0 + q_off);
+      const uint ch1 = *(device const uint *)(p0 + q_off + 8 * FmtAF4G64::P0);
+      half2 a0[4], a1[4];
+#pragma unroll
+      for (uint f = 0; f < 4; ++f) {
+        a0[f] = nibble_subnormal(ch0, f);
+        a1[f] = nibble_subnormal(ch1, f);
+      }
+#pragma unroll
+      for (uint r = 0; r < L; ++r) {
+        const vec<float, 8> bq = *(xt + ulong(r) * K + q * 32);
+#pragma unroll
+        for (uint f = 0; f < 4; ++f) {
+          const float2 bf = reinterpret_cast<thread const float2 *>(&bq)[f];
+          sgmatrix::mma_mixed(dot[r][0], a0[f], bf);
+          sgmatrix::mma_mixed(dot[r][1], a1[f], bf);
+        }
+      }
+    }
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      const uint mt = *(device const uint *)(mp + nf * 8 * 4);
+      const float sc = 16777216.0f * float(as_type<bfloat>(ushort(mt & 0xFFFFu)));
+      const float mn = float(as_type<bfloat>(ushort(mt >> 16)));
+#pragma unroll
+      for (uint r = 0; r < L; ++r) {
+        device const float *rs = s32 + ulong(r) * tileSums;
+        const float2 sum64 = *(device const float2 *)rs + *(device const float2 *)(rs + 8);
+        acc[r][nf] = fma(dot[r][nf], sc, acc[r][nf]);
+        acc[r][nf] = fma(sum64, mn, acc[r][nf]);
+      }
+    }
+    p0 += 2 * QUANT_TILE_ROWS * FmtAF4G64::P0;
+    mp += QUANT_TILE_ROWS * 4;
+    xt += 64;
+    s32 += 16;
+  }
+  const uint stride = p.out_stride;
+  if (splits > 1) {
+    device atomic_uint *counter = counters + (p.out_offset + tg.x * GGUF_TILE_COLUMNS) / GGUF_TILE_COLUMNS;
+#pragma unroll
+    for (uint r = 0; r < L; ++r)
+#pragma unroll
+      for (uint nf = 0; nf < 2; ++nf) {
+        device coherent(device) float *slot =
+            partials + ((ulong(r) * splits + tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+        slot[0] = acc[r][nf].x;
+        slot[stride] = acc[r][nf].y;
+      }
+    if (!split_arrive_last(counter, splits, tid, arrival)) return;
+#pragma unroll
+    for (uint r = 0; r < L; ++r)
+#pragma unroll
+      for (uint nf = 0; nf < 2; ++nf)
+        acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
+          device coherent(device) float *slot =
+              partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+          return float2(slot[0], slot[stride]);
+        });
+    split_release(counter, tid);
+  }
+#pragma unroll
+  for (uint r = 0; r < L; ++r)
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      const uint column = p.out_offset + base + nf * 8 + fm;
+      out[ulong(r * 8 + fn) * stride + column] = Out(acc[r][nf].x);
+      out[ulong(r * 8 + fn + 1) * stride + column] = Out(acc[r][nf].y);
+    }
+}
+
+template <class Out, uint L>
+inline void decode_af4g64_ln_gu_f32(device const float *table, device const float *sums,
+                                    device uchar *g0, device uchar *gm,
+                                    device uchar *u0, device uchar *um,
+                                    device Out *out, device coherent(device) float *partials,
+                                    device atomic_uint *counters, const GgufDecodeParams p,
+                                    uint2 tg, uint tid, uint sg, uint lane,
+                                    threadgroup uint *arrival) {
+  const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
+  const ulong tileSums = table16_sums_per_tile(K);
+  const uint units = spans / 4;
+  const uint s0 = (tg.y * units / splits) * 4, s1 = ((tg.y + 1) * units / splits) * 4;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint fm = l.fm, fn = l.fn, c = fn / 2;
+  const uint col_base = tg.x * 32 + sg * 8;
+  const uint plane_tile = col_base / QUANT_TILE_ROWS, plane_row = col_base % QUANT_TILE_ROWS;
+
+  const ulong at0 = (ulong(plane_tile) * groups + 2 * s0) * QUANT_TILE_ROWS + plane_row + fm;
+  device uchar *pg0 = g0 + at0 * FmtAF4G64::P0 + c * 4;
+  device uchar *pu0 = u0 + at0 * FmtAF4G64::P0 + c * 4;
+  const ulong meta_at0 = ((ulong(plane_tile) * spans + s0) * QUANT_TILE_ROWS + plane_row + fm) * 4;
+  device uchar *mgp = gm + meta_at0;
+  device uchar *mup = um + meta_at0;
+  device const vec<float, 8> *xt =
+      reinterpret_cast<device const vec<float, 8> *>(table + ulong(s0) * GGUF_TABLE16_SPAN_VALUES) + (fm * 4 + c);
+  device const float *s32 = sums + table16_sums32_offset(K) + ulong(s0) * GGUF_TABLE16_SPAN_SUMS + fn;
+
+  float2 acc_g[L], acc_u[L];
+#pragma unroll
+  for (uint r = 0; r < L; ++r) acc_g[r] = acc_u[r] = float2(0.0f);
+
+  for (uint s = s0; s < s1; ++s) {
+    float2 dot_g[L], dot_u[L];
+#pragma unroll
+    for (uint r = 0; r < L; ++r) dot_g[r] = dot_u[r] = float2(0.0f);
+#pragma unroll
+    for (uint q = 0; q < 2; ++q) {
+      const ulong q_off = ulong(q) * QUANT_TILE_ROWS * FmtAF4G64::P0;
+      const uint chg = *(device const uint *)(pg0 + q_off);
+      const uint chu = *(device const uint *)(pu0 + q_off);
+      half2 ag[4], au[4];
+#pragma unroll
+      for (uint f = 0; f < 4; ++f) {
+        ag[f] = nibble_subnormal(chg, f);
+        au[f] = nibble_subnormal(chu, f);
+      }
+#pragma unroll
+      for (uint r = 0; r < L; ++r) {
+        const vec<float, 8> bq = *(xt + ulong(r) * K + q * 32);
+#pragma unroll
+        for (uint f = 0; f < 4; ++f) {
+          const float2 bf = reinterpret_cast<thread const float2 *>(&bq)[f];
+          sgmatrix::mma_mixed(dot_g[r], ag[f], bf);
+          sgmatrix::mma_mixed(dot_u[r], au[f], bf);
+        }
+      }
+    }
+    const uint mg = *(device const uint *)mgp;
+    const float scg = 16777216.0f * float(as_type<bfloat>(ushort(mg & 0xFFFFu)));
+    const float mng = float(as_type<bfloat>(ushort(mg >> 16)));
+    const uint mu = *(device const uint *)mup;
+    const float scu = 16777216.0f * float(as_type<bfloat>(ushort(mu & 0xFFFFu)));
+    const float mnu = float(as_type<bfloat>(ushort(mu >> 16)));
+#pragma unroll
+    for (uint r = 0; r < L; ++r) {
+      device const float *rs = s32 + ulong(r) * tileSums;
+      const float2 sum64 = *(device const float2 *)rs + *(device const float2 *)(rs + 8);
+      acc_g[r] = fma(dot_g[r], scg, acc_g[r]);
+      acc_g[r] = fma(sum64, mng, acc_g[r]);
+      acc_u[r] = fma(dot_u[r], scu, acc_u[r]);
+      acc_u[r] = fma(sum64, mnu, acc_u[r]);
+    }
+    pg0 += 2 * QUANT_TILE_ROWS * FmtAF4G64::P0;
+    pu0 += 2 * QUANT_TILE_ROWS * FmtAF4G64::P0;
+    mgp += QUANT_TILE_ROWS * 4;
+    mup += QUANT_TILE_ROWS * 4;
+    xt += 64;
+    s32 += 16;
+  }
+  const uint stride = p.out_stride;
+  const uint column = p.out_offset + col_base + fm;
+  if (splits > 1) {
+    device atomic_uint *counter = counters + (p.out_offset + tg.x * 32) / 32;
+#pragma unroll
+    for (uint r = 0; r < L; ++r) {
+      device coherent(device) float *at_g = partials + ((ulong(r) * splits + tg.y) * 8 + fn) * stride + column;
+      at_g[0] = acc_g[r].x;
+      at_g[stride] = acc_g[r].y;
+      device coherent(device) float *at_u = partials + (((ulong(L) + r) * splits + tg.y) * 8 + fn) * stride + column;
+      at_u[0] = acc_u[r].x;
+      at_u[stride] = acc_u[r].y;
+    }
+    if (!split_arrive_last(counter, splits, tid, arrival)) return;
+#pragma unroll
+    for (uint r = 0; r < L; ++r) {
+      acc_g[r] = split_sum(acc_g[r], tg.y, splits, [&](uint s) {
+        device coherent(device) float *at = partials + ((ulong(r) * splits + s) * 8 + fn) * stride + column;
+        return float2(at[0], at[stride]);
+      });
+      acc_u[r] = split_sum(acc_u[r], tg.y, splits, [&](uint s) {
+        device coherent(device) float *at = partials + (((ulong(L) + r) * splits + s) * 8 + fn) * stride + column;
+        return float2(at[0], at[stride]);
+      });
+    }
+    split_release(counter, tid);
+  }
+#pragma unroll
+  for (uint r = 0; r < L; ++r) {
+    const float2 gate = float2(float(bfloat(acc_g[r].x)), float(bfloat(acc_g[r].y)));
+    const float2 up = float2(float(bfloat(acc_u[r].x)), float(bfloat(acc_u[r].y)));
+    out[ulong(r * 8 + fn) * stride + column] = Out(up.x * splash_silu(gate.x));
+    out[ulong(r * 8 + fn + 1) * stride + column] = Out(up.y * splash_silu(gate.y));
+  }
+}
 } // namespace gguf_sg
 
 #define GGUF_SGF_NF4_KERNEL(Name, F, Out)                                                                       \
@@ -2126,24 +2359,11 @@ inline void decode_af4g64_nf4_gu_f32(device const float *table, device const flo
   }
 GGUF_SGF_NF4_KERNEL(gguf_decode_sgf_q4k_l1_a_nf4, gguf_sg::F32Format<FmtQ4K>::type, bfloat)
 GGUF_SGF_NF4_KERNEL(gguf_decode_sgf_q4k_l1_a_nf4_f32, gguf_sg::F32Format<FmtQ4K>::type, float)
+GGUF_SGF_NF4_KERNEL(gguf_decode_sgf_q6k_l1_a_nf4, gguf_sg::F32Format<FmtQ6K>::type, bfloat)
 GGUF_SGF_NF4_KERNEL(gguf_decode_sgf_q6k_l1_a_nf4_f32, gguf_sg::F32Format<FmtQ6K>::type, float)
+GGUF_SGF_NF4_KERNEL(gguf_decode_sgf_q80_l1_a_nf4, gguf_sg::F32Format<FmtQ80>::type, bfloat)
 GGUF_SGF_NF4_KERNEL(gguf_decode_sgf_q80_l1_a_nf4_f32, gguf_sg::F32Format<FmtQ80>::type, float)
 #undef GGUF_SGF_NF4_KERNEL
-
-kernel void gguf_decode_sgf_q4k_l1_gu_nf4(
-    device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
-    device uchar *g0 [[buffer(2)]], device uchar *g1 [[buffer(3)]], device uchar *gm [[buffer(4)]],
-    device uchar *u0 [[buffer(5)]], device uchar *u1 [[buffer(6)]], device uchar *um [[buffer(7)]],
-    device bfloat *out [[buffer(8)]], device coherent(device) float *partials [[buffer(9)]],
-    device atomic_uint *counters [[buffer(10)]], constant GgufDecodeParams &p [[buffer(11)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  typedef gguf_sg::F32Format<FmtQ4K>::type F;
-  threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];
-  threadgroup uint arrival;
-  gguf_sg::decode_nf4_gu_f32<F, bfloat>(table, sums, g0, g1, gm, u0, u1, um, out, partials, counters, p, tg, tid, sg,
-                                        lane, coefs, &arrival);
-}
 
 kernel void gguf_decode_sgf_q4k_l1_fused_nf4(
     device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
@@ -2166,6 +2386,21 @@ kernel void gguf_decode_sgf_q4k_l1_fused_nf4(
   const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);
   gguf_sg::decode_nf4_f32<F, bfloat>(table, sums, w0, w1, meta, out, partials, counters, q, local, tid, sg, lane,
                                      coefs, &arrival);
+}
+
+kernel void gguf_decode_sgf_q4k_l1_gu_nf4(
+    device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
+    device uchar *g0 [[buffer(2)]], device uchar *g1 [[buffer(3)]], device uchar *gm [[buffer(4)]],
+    device uchar *u0 [[buffer(5)]], device uchar *u1 [[buffer(6)]], device uchar *um [[buffer(7)]],
+    device bfloat *out [[buffer(8)]], device coherent(device) float *partials [[buffer(9)]],
+    device atomic_uint *counters [[buffer(10)]], constant GgufDecodeParams &p [[buffer(11)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  typedef gguf_sg::F32Format<FmtQ4K>::type F;
+  threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];
+  threadgroup uint arrival;
+  gguf_sg::decode_nf4_gu_f32<F, bfloat>(table, sums, g0, g1, gm, u0, u1, um, out, partials, counters, p, tg, tid, sg,
+                                        lane, coefs, &arrival);
 }
 kernel void gguf_decode_sgf_q4ku_l1_a_nf4(
     device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
@@ -2346,6 +2581,70 @@ kernel void gguf_decode_sgf_af4g64_l1_fused_nf4(
   gguf_sg::decode_af4g64_nf4_f32<bfloat>(table, sums, w0, meta, out, partials, counters, q, local, tid, sg, lane,
                                          &arrival);
 }
+#define GGUF_SGF_AF4G64_LN_KERNELS(L)                                                                           \
+  kernel void gguf_decode_sgf_af4g64_l##L##_a_nf4(                                                              \
+      device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+      device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],         \
+      device bfloat *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],                  \
+      device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],                       \
+      constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],                    \
+      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],                     \
+      uint lane [[thread_index_in_simdgroup]]) {                                                                \
+    (void)w1; (void)aux;                                                                                        \
+    threadgroup uint arrival;                                                                                   \
+    gguf_sg::decode_af4g64_ln_f32<bfloat, L>(table, sums, w0, meta, out, partials, counters, p, tg, tid, sg,    \
+                                             lane, &arrival);                                                   \
+  }                                                                                                             \
+  kernel void gguf_decode_sgf_af4g64_l##L##_a_nf4_f32(                                                          \
+      device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+      device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],         \
+      device float *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],                   \
+      device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],                       \
+      constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],                    \
+      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],                     \
+      uint lane [[thread_index_in_simdgroup]]) {                                                                \
+    (void)w1; (void)aux;                                                                                        \
+    threadgroup uint arrival;                                                                                   \
+    gguf_sg::decode_af4g64_ln_f32<float, L>(table, sums, w0, meta, out, partials, counters, p, tg, tid, sg,     \
+                                            lane, &arrival);                                                    \
+  }                                                                                                             \
+  kernel void gguf_decode_sgf_af4g64_l##L##_gu_nf4(                                                             \
+      device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+      device uchar *g0 [[buffer(2)]], device uchar *g1 [[buffer(3)]], device uchar *gm [[buffer(4)]],           \
+      device uchar *u0 [[buffer(5)]], device uchar *u1 [[buffer(6)]], device uchar *um [[buffer(7)]],           \
+      device bfloat *out [[buffer(8)]], device coherent(device) float *partials [[buffer(9)]],                  \
+      device atomic_uint *counters [[buffer(10)]], constant GgufDecodeParams &p [[buffer(11)]],                 \
+      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                    \
+    (void)g1; (void)u1;                                                                                         \
+    threadgroup uint arrival;                                                                                   \
+    gguf_sg::decode_af4g64_ln_gu_f32<bfloat, L>(table, sums, g0, gm, u0, um, out, partials, counters, p, tg,    \
+                                                tid, sg, lane, &arrival);                                       \
+  }                                                                                                             \
+  kernel void gguf_decode_sgf_af4g64_l##L##_fused_nf4(                                                          \
+      device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+      device uchar *w0a [[buffer(2)]], device uchar *w1a [[buffer(3)]], device uchar *ma [[buffer(4)]],         \
+      device uchar *w0b [[buffer(5)]], device uchar *w1b [[buffer(6)]], device uchar *mb [[buffer(7)]],         \
+      device uchar *w0c [[buffer(8)]], device uchar *w1c [[buffer(9)]], device uchar *mc [[buffer(10)]],        \
+      device bfloat *out [[buffer(11)]], device coherent(device) float *partials [[buffer(12)]],                \
+      device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]],            \
+      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                    \
+    (void)w1a; (void)w1b; (void)w1c;                                                                            \
+    threadgroup uint arrival;                                                                                   \
+    const uint t0 = p.cols[0] / GGUF_TILE_COLUMNS, t1 = t0 + p.cols[1] / GGUF_TILE_COLUMNS;                     \
+    const uint s = tg.x < t0 ? 0 : tg.x < t1 ? 1 : 2;                                                           \
+    device uchar *w0 = s == 0 ? w0a : s == 1 ? w0b : w0c;                                                       \
+    device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                        \
+    const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};                             \
+    const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);                                            \
+    gguf_sg::decode_af4g64_ln_f32<bfloat, L>(table, sums, w0, meta, out, partials, counters, q, local, tid, sg, \
+                                             lane, &arrival);                                                   \
+  }
+GGUF_SGF_AF4G64_LN_KERNELS(2)
+GGUF_SGF_AF4G64_LN_KERNELS(3)
+GGUF_SGF_AF4G64_LN_KERNELS(4)
+#undef GGUF_SGF_AF4G64_LN_KERNELS
 #undef GGUF_SGF_FORMAT
 #undef GGUF_SGF_LANES
 #undef GGUF_SGF_EPILOGUES

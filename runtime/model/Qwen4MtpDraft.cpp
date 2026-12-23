@@ -84,7 +84,8 @@ Qwen4MtpDraft::loadOptional(metal::MetalBackend &backend, const std::vector<std:
     w.residentBytes = plan->residentBytes;
 
     WeightFile file(backend, w.image, "target/mtp-layer.bin", plan->magic, plan->layer, plan->type, plan->bytes, "");
-    const BlockTargetFormat format{.float32Norms = true, .gdnOutputOrder = ops::GdnHeadOrder::Tiled};
+    const BlockTargetFormat format{
+        .float32Norms = true, .gdnOutputOrder = ops::GdnHeadOrder::Tiled, .rmsEpsilon = layout.rmsEpsilon};
     w.enorm = format.norm(file, layout.hiddenSize, "mtp-enorm");
     w.hnorm = format.norm(file, layout.streamWidth(), "mtp-hnorm");
     w.ehProj = format.projection(file, layout.hiddenSize, 2 * layout.hiddenSize, "mtp-eh-proj");
@@ -127,6 +128,9 @@ Qwen4MtpDraft::Qwen4MtpDraft(metal::MetalBackend &backend, Qwen4MtpWeights weigh
   scratch_.lowSums = alloc(uint64_t{R} * 256 * sizeof(float), "mtp-low-sums");
   scratch_.gate = alloc(uint64_t{R} * SW * sizeof(uint16_t), "mtp-gate");
   scratch_.weights = alloc(uint64_t{R} * S * sizeof(float), "mtp-weights");
+  scratch_.hyperNormPartials = alloc(ops::HyperNormScratch::kPartialsBytes, "mtp-hyper-norm-partials");
+  scratch_.hyperNormCounters = alloc(ops::HyperNormScratch::kCountersBytes, "mtp-hyper-norm-counters");
+  std::memset(scratch_.hyperNormCounters.contents(), 0, scratch_.hyperNormCounters.sizeBytes());
   scratch_.mixed = alloc(uint64_t{R} * H * sizeof(uint16_t), "mtp-mixed");
   scratch_.qkv = alloc(uint64_t{R} * layout_.packedFullWidth * sizeof(uint16_t), "mtp-qkv");
   scratch_.queries = alloc(uint64_t{R} * layout_.attentionWidth * sizeof(uint16_t), "mtp-queries");
@@ -410,7 +414,8 @@ void Qwen4MtpDraft::addMix(metal::CommandGraph &graph, const Qwen4HyperWeights &
       scratch_.linearInput, scratch_.linearSums, scratch_.linearPartials, scratch_.linearCounters, {}};
   ops::HyperConnection::addNorm(graph, scratch_.streams, hyper.norm, hyper.inject, scratch_.normalized,
                                 scratch_.weights, hs, rows, combines ? scratch_.branch : metal::MetalBuffer{},
-                                {}, operators_.hyperNormGroupRows(rows));
+                                {scratch_.hyperNormPartials, scratch_.hyperNormCounters},
+                                operators_.hyperNormGroupRows(rows));
   const ops::LinearPlan downPlan = lin.plan(hyper.down, rows);
   const ops::LinearPlan upPlan = lin.plan(hyper.up, rows);
   const bool lowTableInDown = upPlan.input() == ops::LinearInput::Table16F &&

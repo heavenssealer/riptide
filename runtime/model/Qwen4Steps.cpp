@@ -229,11 +229,12 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
   prefill_ = backend_.allocateBuffer(bytes.prefillBytes, metal::BufferStorage::Shared, "qwen4-prefill-scratch");
   decode_ = backend_.allocateBuffer(bytes.decodeBytes, metal::BufferStorage::Shared, "qwen4-decode-scratch");
   if (backend_.capabilities().appleGpuFamily < 9) {
+    const uint32_t lowTableRows = ops::kMaximumRegisterRows;
     lowTable_ = backend_.allocateBuffer(
-        ops::tableBytes(geometry_.hyperRank, GGUF_TABLE16_ROWS, ops::LinearInput::Table16F),
+        ops::tableBytes(geometry_.hyperRank, lowTableRows, ops::LinearInput::Table16F),
         metal::BufferStorage::Private, "qwen4-low-table16f");
     lowSums_ = backend_.allocateBuffer(
-        ops::tableSumsBytes(ops::LinearInput::Table16F, geometry_.hyperRank, GGUF_TABLE16_ROWS),
+        ops::tableSumsBytes(ops::LinearInput::Table16F, geometry_.hyperRank, lowTableRows),
         metal::BufferStorage::Private, "qwen4-low-sums16f");
   }
   prefillBlocksOffset_ = bytes.prefillBlocks;

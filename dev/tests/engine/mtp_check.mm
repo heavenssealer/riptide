@@ -307,15 +307,21 @@ int main(int argc, char **argv) {
         require(firstPending.has_value(), "no pending token after prefill");
         uint32_t anchor = *firstPending;
 
-        // Ingest prompt pairs (h_{t-1}, prompt[t]) for t = 1..N-1 into blk.40 KV ring.
+        // Ingest prompt pairs (h_{t-1}, prompt[t]) for t = 1..N-1 into blk.40 KV ring in kMaxIngestRows chunks.
         const metal::MetalBuffer prefillStreams = RuntimeInstrumentation::prefillStreamsBuffer(runtime, 0);
         if (prompt.size() >= 2) {
-          const uint32_t n = static_cast<uint32_t>(prompt.size() - 1);
-          metal::CommandGraph g;
-          mtp->addForward(g, 0, n, std::span(prompt).subspan(1, n), prefillStreams, true, 0, false,
-                          q4Weights->tokenEmbedding, q4Weights->logitsProjection, invFreq, ropeScale, reverseOrder);
-          static_cast<void>(backend.submitCommandAsync(g.command()).wait());
-          mtp->advanceKv(0, n);
+          const uint32_t total = static_cast<uint32_t>(prompt.size() - 1);
+          const uint64_t streamRowBytes = uint64_t{q4Layout->streamWidth()} * sizeof(float);
+          for (uint32_t off = 0; off < total; off += Qwen4MtpDraft::kMaxIngestRows) {
+            const uint32_t chunk = std::min(total - off, Qwen4MtpDraft::kMaxIngestRows);
+            const metal::MetalBuffer hiddenChunk =
+                prefillStreams.view(uint64_t{off} * streamRowBytes, uint64_t{chunk} * streamRowBytes);
+            metal::CommandGraph g;
+            mtp->addForward(g, 0, chunk, std::span(prompt).subspan(1 + off, chunk), hiddenChunk, true, off, false,
+                            q4Weights->tokenEmbedding, q4Weights->logitsProjection, invFreq, ropeScale, reverseOrder);
+            static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+            mtp->advanceKv(0, chunk);
+          }
         }
         {
           metal::CommandGraph g;
