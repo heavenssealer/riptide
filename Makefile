@@ -422,19 +422,15 @@ $(ENGINE_BUILD)/%.o: runtime/%.mm
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(BUILD)/kitani-kernel.inc: dev/tools/kitani_metal_source.py runtime/metal/kernels/shared/moe_gguf_mma.metal $(KERNEL_HEADERS)
-	@mkdir -p $(dir $@)
-	python3 $< --header $@
-
-$(BUILD)/mtp-kernel.inc: dev/tools/kitani_metal_source.py runtime/metal/kernels/decode/mtp.metal $(KERNEL_HEADERS)
+$(BUILD)/mtp-kernel.inc: dev/tools/embed_metal_source.py runtime/metal/kernels/decode/mtp.metal $(KERNEL_HEADERS)
 	@mkdir -p $(dir $@)
 	python3 $< --header --source metal/kernels/decode/mtp.metal --symbol kMtpShader $@
 
-$(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/kitani-kernel.inc $(BUILD)/mtp-kernel.inc
+$(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/mtp-kernel.inc
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) -I$(BUILD) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/kitani-kernel.inc $(BUILD)/mtp-kernel.inc
+$(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm $(BUILD)/mtp-kernel.inc
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) -I$(BUILD) $(ENGINE_DEPFLAGS) \
 		-DSPLASH_BACKEND_INSTRUMENTATION=1 -c $< -o $@

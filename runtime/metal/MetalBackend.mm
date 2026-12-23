@@ -46,7 +46,6 @@
 
 namespace splash::metal {
 namespace {
-#include "kitani-kernel.inc"
 #include "mtp-kernel.inc"
 
 // The accelerator entry that backs a Metal device publishes gpu-core-count.
@@ -1536,7 +1535,6 @@ struct MetalBackend::Impl {
     // Allocations hold it weakly: they may outlive the backend.
     std::shared_ptr<Residency> residency;
     __strong id<MTLLibrary> library = nil;
-    __strong id<MTLLibrary> kitaniLibrary = nil;
     __strong id<MTLLibrary> mtpLibrary = nil;
     // Looked up for every dispatch when its command is prepared, which the
     // GPU may be waiting for; a hit allocates nothing. Used only by the
@@ -2790,7 +2788,6 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
 
         impl_->library = loadLibrary(impl_->device, metallibPath);
-        (void)kKitaniShader;
         {
             MTLCompileOptions *mtpOpts = [[MTLCompileOptions alloc] init];
             mtpOpts.languageVersion = MTLLanguageVersion4_0;

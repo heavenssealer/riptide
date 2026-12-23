@@ -53,10 +53,10 @@ static inline void draft_rope(float angle, device float *cosine, device float *s
       }                                                                                     \
     }                                                                                       \
   }
-ROPE_BUILD_TABLES(rope_build_tables, SPLASH_TARGET_ROPE_PAIRS, false)
+ROPE_BUILD_TABLES(rope_build_tables, SPLASH_TARGET_ROPE_PAIRS, true)
 ROPE_BUILD_TABLES(rope_build_tables_precise, SPLASH_TARGET_ROPE_PAIRS, true)
 // Rows of 64 pairs: whole heads of 128 dimensions.
-ROPE_BUILD_TABLES(rope_build_tables_p64, 64u, false)
+ROPE_BUILD_TABLES(rope_build_tables_p64, 64u, true)
 ROPE_BUILD_TABLES(rope_build_tables_p64_precise, 64u, true)
 #undef ROPE_BUILD_TABLES
 
@@ -89,9 +89,9 @@ ROPE_BUILD_TABLES(rope_build_tables_p64_precise, 64u, true)
     target_cosine[ulong(packed) * TargetPairs + pair] = rope.x;                             \
     target_sine[ulong(packed) * TargetPairs + pair] = rope.y;                               \
   }
-ROPE_BUILD_TREE_TABLES(rope_build_tree_tables, SPLASH_TARGET_ROPE_PAIRS, false)
+ROPE_BUILD_TREE_TABLES(rope_build_tree_tables, SPLASH_TARGET_ROPE_PAIRS, true)
 ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_precise, SPLASH_TARGET_ROPE_PAIRS, true)
-ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_p64, 64u, false)
+ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_p64, 64u, true)
 ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_p64_precise, 64u, true)
 #undef ROPE_BUILD_TREE_TABLES
 
@@ -118,6 +118,6 @@ ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_p64_precise, 64u, true)
       }                                                                                     \
     }                                                                                       \
   }
-ROPE_BUILD_DRAFT_RANGE_TABLES(rope_build_draft_range_tables, false)
+ROPE_BUILD_DRAFT_RANGE_TABLES(rope_build_draft_range_tables, true)
 ROPE_BUILD_DRAFT_RANGE_TABLES(rope_build_draft_range_tables_precise, true)
 #undef ROPE_BUILD_DRAFT_RANGE_TABLES

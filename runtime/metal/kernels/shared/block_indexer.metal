@@ -158,7 +158,7 @@ inline void indexer_pool_store(float sum, BlockIndexerBlock block, device const 
   // The block's row of the target's RoPE table, scaled as the queries' are.
   if (tid < kPairs) {
     const float2 rope =
-        target_rope_pair(uint3(block.rope[0], block.rope[1], block.rope[2]), inverse_frequencies, tid, rope_scale);
+        target_rope_pair<true>(uint3(block.rope[0], block.rope[1], block.rope[2]), inverse_frequencies, tid, rope_scale);
     cosine[tid] = rope.x;
     sine[tid] = rope.y;
   }

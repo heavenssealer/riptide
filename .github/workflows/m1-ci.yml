@@ -1,20 +1,19 @@
-name: M1 fork CI
+name: Riptide CI
 
-# The fork's own checks on GitHub's hosted Apple Silicon runners. Upstream's
-# ci.yml runs on Blacksmith and self-hosted Macs this fork has no access to,
-# so none of its jobs ever starts here. Hosted runners have no GPU the Metal
-# tests support: test-engine-metal, the sanitizers' Metal runs and the
-# real-model gates stay on a contributor's Mac, as each PR reports them.
+# Runs source, CPU runtime, Python, and native build checks on GitHub's hosted
+# Apple Silicon runners. Hosted runners do not expose a Metal GPU compatible
+# with Metal 4 tests, so test-engine-metal, Metal sanitizers, and real-model
+# parity gates are run locally on contributor Apple Silicon hardware.
 
 on:
   pull_request:
-    branches: ["apple7-m1-*", "m1"]
+    branches: ["main", "feat/*", "apple7-m1-*"]
   push:
-    branches: ["apple7-m1-*"]
+    branches: ["main", "feat/*"]
   workflow_dispatch:
 
 concurrency:
-  group: m1-ci-${{ github.event_name }}-${{ github.ref }}
+  group: riptide-ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:

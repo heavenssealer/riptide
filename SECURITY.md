@@ -1,14 +1,14 @@
 # Security
 
-Please report vulnerabilities privately to <contact@inco.ai> rather than in a
-public issue. Include the Splash version (`splash --version`), macOS version,
-and steps to reproduce. We will acknowledge your report and keep you informed
-until it is resolved.
+To report a security vulnerability in **Riptide**, please use GitHub's private Security Advisory workflow on this repository rather than opening a public issue. Include the commit SHA (`./build/splash --version`), macOS version, hardware, and steps to reproduce.
 
-Splash serves on `127.0.0.1`, and authentication is off by default. Before
-exposing the server beyond the local machine, set a key with `SPLASH_API_KEY`
-or `splash serve --api-key`; API requests then need it as a bearer token or
-`x-api-key`. `--allowed-origin '*'` lets every web page open in a browser that
-reaches the server use it, so set a key with it. Crash traces, which Splash
-records only with `SPLASH_CRASH_TRACE=1`, can contain private conversation
-data. Exposing the server without a key or a proxy is outside the threat model.
+If a vulnerability originates in upstream Splash, please also notify upstream maintainers via [incoai/splash](https://github.com/incoai/splash).
+
+## Deployment hardening
+
+Riptide serves on `127.0.0.1` by default with authentication disabled. Before exposing the server beyond localhost:
+
+- Set an API key with `SPLASH_API_KEY` or `--api-key` (enforced via `Authorization: Bearer` or `x-api-key`).
+- Avoid `--allowed-origin '*'` unless authentication is enabled.
+- Keep `SPLASH_CRASH_TRACE` disabled in production (`SPLASH_CRASH_TRACE=1` crash traces may include prompt/conversation data).
+- Exposing an unauthenticated local inference server directly to untrusted networks is outside the threat model.

@@ -1,5 +1,25 @@
-Splash contains the third-party material below, which keeps its own license.
-The SemIf code in server/dialects/scoring.py carries its MIT notice in that file.
+Riptide is a derivative work built on top of the upstream Apache-2.0 projects
+below, and contains the additional third-party material that follows, each
+keeping its own license. The SemIf code in server/dialects/scoring.py carries
+its MIT notice in that file.
+
+Inco Splash 1.9.1 (https://github.com/incoai/splash)
+
+Riptide derives its core runtime, engine, Metal 4.0 kernel framework, model
+targets, Python HTTP server, and documentation from Inco's Splash (through
+upstream release 1.9.1).
+
+Copyright 2025-2026 Inco / Splash contributors
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+paperniuk/splash 1.9.1-m1 (https://github.com/paperniuk/splash)
+
+Riptide incorporates the Apple7/Apple8 (M1/M2) community port, Metal 4.0
+register/MMA compatibility layers, and ANE FFN calibration from
+paperniuk/splash (baseline 1.7.7-m1.1 through 1.9.1-m1 / PR #198).
+
+Copyright 2025-2026 paperniuk/splash contributors
+Licensed under the Apache License, Version 2.0 (LICENSE).
 
 llama.cpp (https://github.com/ggml-org/llama.cpp)
 
