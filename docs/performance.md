@@ -1,6 +1,12 @@
 # Performance
 
-[Back to Splash](../README.md#performance)
+[Back to the docs](README.md)
+
+> **Riptide Apple M1 Max (Apple7) benchmarks:** For verified Riptide `main`
+> measurements on M1 Max (`Muse-Glimmer-1.5-30B`, `Qwen4-35B-A3B`, Hard
+> Intelligence Gauntlet v4, and 300-DPI charts), see the
+> [Riptide README](../README.md) and [`benchmarks/`](../benchmarks/README.md).
+> The sections below preserve upstream Splash benchmark measurements.
 
 ## Splash 1.0 launch benchmarks
 

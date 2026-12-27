@@ -12,8 +12,9 @@ order:
 Each model below has two parts: closeness to bf16, one table per model, and
 speed, one section per Mac that measured it.
 
-Measured so far: [Qwen3.8-27B](#qwen38-27b). For other models, the
-[model table](../README.md#models) lists the usual checkpoints.
+Measured so far: [Qwen3.8-27B](#qwen38-27b). For other models, see
+[supported model families](../README.md#supported-model-families) and
+[Models](models.md).
 
 ## 1. Does it fit
 

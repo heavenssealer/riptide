@@ -1,6 +1,6 @@
 # Security
 
-To report a security vulnerability in **Riptide**, please use GitHub's private Security Advisory workflow on this repository rather than opening a public issue. Include the commit SHA (`./build/splash --version`), macOS version, hardware, and steps to reproduce.
+To report a security vulnerability in **Riptide**, please use GitHub's private Security Advisory workflow on this repository rather than opening a public issue. Include the commit SHA (`git rev-parse --short HEAD`), macOS version, hardware, and steps to reproduce.
 
 If a vulnerability originates in upstream Splash, please also notify upstream maintainers via [incoai/splash](https://github.com/incoai/splash).
 

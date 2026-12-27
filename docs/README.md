@@ -1,13 +1,29 @@
-# Splash documentation
+# Riptide documentation
 
-These documents run from using Splash to working on it:
+Riptide builds on upstream [Splash `1.9.1`](https://github.com/incoai/splash)
+and [`paperniuk/splash` `1.9.1-m1`](https://github.com/paperniuk/splash) with
+Apple7/Apple8 (M1/M2) Metal 4.0 and hybrid GPU + ANE optimizations. The CLI
+wrapper (`./splash`), native binary (`build/splash`), and `SPLASH_*`
+environment variables keep their upstream names for compatibility.
 
-- [Server](server.md): building and running Splash, its server's options, where
-  models are kept, API model aliases, reasoning and thinking settings, agent
-  launchers, and upgrading.
+Start with the Riptide-specific overviews, then use the shared Splash reference
+documents below:
+
+- [README](../README.md): project overview, verified Apple M1 Max benchmarks,
+  building from source, launchers, and runtime controls.
+- [AGENTS.md](../AGENTS.md): engineering invariants, architecture map,
+  verification gates, and Apple7 optimization playbook.
+- [Benchmarks](../benchmarks/README.md): Hard Intelligence Gauntlet v4
+  methodology and raw JSON results.
+
+### Reference guides
+
+- [Server](server.md): building and running the `./splash` CLI, server options,
+  where models are kept, API model aliases, reasoning and thinking settings,
+  agent launchers, and upgrading.
 - [API](api.md): the endpoints, request fields and limits, sampling, streaming,
   tool calls, structured output, images and PDFs, status and errors.
-- [Models](models.md): the model formats Splash loads, drafts, vision, chat
+- [Models](models.md): the model formats supported, drafts, vision, chat
   templates, local model files and Splash packages.
 - [Internals](internals.md): the code's boundaries, installation, weight
   loading, kernels, sparse attention, Neural Engine prefill, host steps,
@@ -16,7 +32,9 @@ These documents run from using Splash to working on it:
 - [Validate](validate.md): the checks, the release check and local benchmarks.
 - [Package](package.md): the release archive and bottle, the desktop app, its
   updates and releases, and private test releases.
-- [Performance](performance.md): measurements and how they were made.
+- [Performance](performance.md): upstream Splash benchmark measurements and
+  methodology (see [README](../README.md) and [Benchmarks](../benchmarks/README.md)
+  for Riptide M1 Max measurements).
 - [Quants](quants.md): choosing a quant by memory, closeness to bf16 and
   speed, with measurements per model.
 

@@ -1,6 +1,6 @@
 # Contributing to Riptide
 
-Issues and pull requests are welcome: bugs, Apple Silicon kernel optimizations, model requests, and questions about running Riptide on your Mac. When opening an issue, include the commit SHA (`./build/splash --version`), Mac chip, macOS version, and model configuration.
+Issues and pull requests are welcome: bugs, Apple Silicon kernel optimizations, model requests, and questions about running Riptide on your Mac. When opening an issue, include the commit SHA (`git rev-parse --short HEAD`), Mac chip, macOS version, and model configuration.
 
 Open pull requests against `main`. For larger architectural changes, open an issue first to align on design and parity verification. Describe in the pull request what changed, before/after benchmark timings, and how you verified it: `make check` runs source, CPU, Metal, and Python checks without requiring model weights; real-model validation steps are documented in [docs/validate.md](docs/validate.md).
 
