@@ -20,38 +20,110 @@ constant constexpr uint kSparseSgfBlocks = 32 / SPLASH_ATTENTION_BLOCK_TOKENS;
 static_assert(SplashSparsePartitionBlocks % kSparseSgfBlocks == 0,
               "a partition unit is whole register steps");
 
+template <typename CacheElement> struct SparseStageType {
+  using type = typename SplashKvFormat<CacheElement>::Staged;
+};
+template <> struct SparseStageType<SplashKvNvfp4> {
+  using type = half;
+};
+
 template <typename CacheElement> struct SparseScratch {
   uint entries[kSparseSgfBlocks];
   SplashKvPage pages[kSparseSgfBlocks];
   uint places[kSparseSgfBlocks];
-  alignas(16) CacheElement values[SPLASH_KV_HEAD_DIMENSION * 32];
+  alignas(16) typename SparseStageType<CacheElement>::type values[SPLASH_KV_HEAD_DIMENSION * 32];
 };
 
 // Copies the step's values, token-major in the cache, into the stage as
 // [dimension][token]; tokens of a slot past the list's end are zero.
+// For NVFP4, expands each 16-dimension E2M1 block (8 code bytes + 1 E4M3 scale)
+// directly into exact IEEE half values in the transposed stage (2x MMA rate).
 template <uint KVHeads, typename CacheElement>
 inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratch,
                                  const SplashKvAddressing<KVHeads, SPLASH_KV_HEAD_DIMENSION, CacheElement> addressing,
                                  uint thread_index, uint threads) {
   constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
-  constexpr uint PerChunk = 16 / sizeof(CacheElement);
-  constexpr uint RowChunks = D / PerChunk;
-  for (uint chunk = thread_index; chunk < 32 * RowChunks; chunk += threads) {
-    const uint token = chunk / RowChunks, first = chunk % RowChunks * PerChunk;
-    const uint slot = token / SPLASH_ATTENTION_BLOCK_TOKENS;
-    uint4 data = 0;
-    if (scratch.entries[slot] != SplashSparseNoEntry) {
-      const uint page_token =
-          scratch.places[slot] * SPLASH_ATTENTION_BLOCK_TOKENS + token % SPLASH_ATTENTION_BLOCK_TOKENS;
-      device const CacheElement *row = addressing.page(scratch.pages[slot]).values + ulong(page_token) * D + first;
-      data = *reinterpret_cast<device const uint4 *>(row);
-    }
-    thread const CacheElement *element = reinterpret_cast<thread const CacheElement *>(&data);
+  if constexpr (is_same<CacheElement, SplashKvNvfp4>::value) {
+    constexpr uint BlocksPerRow = D / 16;
+    for (uint chunk = thread_index; chunk < 32 * BlocksPerRow; chunk += threads) {
+      const uint token = chunk / BlocksPerRow, blk = chunk % BlocksPerRow;
+      const uint first = blk * 16;
+      const uint slot = token / SPLASH_ATTENTION_BLOCK_TOKENS;
+      half2 h[8];
+      if (scratch.entries[slot] != SplashSparseNoEntry) {
+        const uint page_token =
+            scratch.places[slot] * SPLASH_ATTENTION_BLOCK_TOKENS + token % SPLASH_ATTENTION_BLOCK_TOKENS;
+        const SplashKvPageTensors<SplashKvNvfp4> tensors = addressing.page(scratch.pages[slot]);
+        const uint2 codes = *reinterpret_cast<device const uint2 *>(tensors.values + ulong(page_token) * (D / 2) +
+                                                                    blk * 8);
+        const uint scale_byte = tensors.value_scales[ulong(page_token) * BlocksPerRow + blk];
+        const half scale_h = splash_nvfp4_half_scale(scale_byte);
+        const ushort2 nan2 = scale_byte == SplashNvfp4NanScale ? ushort2(0x7E00u) : ushort2(0u);
+        const uint w0 = codes.x, w1 = codes.y;
+        h[0] = splash_nvfp4_pair_half(w0 & 0xFFu, scale_h, nan2);
+        h[1] = splash_nvfp4_pair_half((w0 >> 8) & 0xFFu, scale_h, nan2);
+        h[2] = splash_nvfp4_pair_half((w0 >> 16) & 0xFFu, scale_h, nan2);
+        h[3] = splash_nvfp4_pair_half(w0 >> 24, scale_h, nan2);
+        h[4] = splash_nvfp4_pair_half(w1 & 0xFFu, scale_h, nan2);
+        h[5] = splash_nvfp4_pair_half((w1 >> 8) & 0xFFu, scale_h, nan2);
+        h[6] = splash_nvfp4_pair_half((w1 >> 16) & 0xFFu, scale_h, nan2);
+        h[7] = splash_nvfp4_pair_half(w1 >> 24, scale_h, nan2);
+      } else {
 #pragma unroll
-    for (uint e = 0; e < PerChunk; ++e)
-      scratch.values[(first + e) * 32 + token] = element[e];
+        for (uint e = 0; e < 8; ++e) h[e] = half2(0.0h);
+      }
+#pragma unroll
+      for (uint e = 0; e < 8; ++e) {
+        scratch.values[(first + 2 * e) * 32 + token] = h[e].x;
+        scratch.values[(first + 2 * e + 1) * 32 + token] = h[e].y;
+      }
+    }
+  } else {
+    constexpr uint PerChunk = 16 / sizeof(CacheElement);
+    constexpr uint RowChunks = D / PerChunk;
+    for (uint chunk = thread_index; chunk < 32 * RowChunks; chunk += threads) {
+      const uint token = chunk / RowChunks, first = chunk % RowChunks * PerChunk;
+      const uint slot = token / SPLASH_ATTENTION_BLOCK_TOKENS;
+      uint4 data = 0;
+      if (scratch.entries[slot] != SplashSparseNoEntry) {
+        const uint page_token =
+            scratch.places[slot] * SPLASH_ATTENTION_BLOCK_TOKENS + token % SPLASH_ATTENTION_BLOCK_TOKENS;
+        device const CacheElement *row = addressing.page(scratch.pages[slot]).values + ulong(page_token) * D + first;
+        data = *reinterpret_cast<device const uint4 *>(row);
+      }
+      thread const CacheElement *element = reinterpret_cast<thread const CacheElement *>(&data);
+#pragma unroll
+      for (uint e = 0; e < PerChunk; ++e)
+        scratch.values[(first + e) * 32 + token] = element[e];
+    }
   }
 }
+
+// Each lane's 16 key dimensions (64 * b + 8 * fn .. +15) match one exact NVFP4
+// 16-element scale block, expanding directly into 8 exact half2 registers (16B)
+// for 4-way half8x8 x float8x8 MMA ILP with zero TGEM.
+template <> struct KeyRun<SplashKvNvfp4> {
+  half2 v[8];
+  void load(device const uchar *codes, uint scale_byte) {
+    const half scale_h = splash_nvfp4_half_scale(scale_byte);
+    const ushort2 nan2 = scale_byte == SplashNvfp4NanScale ? ushort2(0x7E00u) : ushort2(0u);
+    const uint2 c = *reinterpret_cast<device const uint2 *>(codes);
+    const uint w0 = c.x, w1 = c.y;
+    v[0] = splash_nvfp4_pair_half(w0 & 0xFFu, scale_h, nan2);
+    v[1] = splash_nvfp4_pair_half((w0 >> 8) & 0xFFu, scale_h, nan2);
+    v[2] = splash_nvfp4_pair_half((w0 >> 16) & 0xFFu, scale_h, nan2);
+    v[3] = splash_nvfp4_pair_half(w0 >> 24, scale_h, nan2);
+    v[4] = splash_nvfp4_pair_half(w1 & 0xFFu, scale_h, nan2);
+    v[5] = splash_nvfp4_pair_half((w1 >> 8) & 0xFFu, scale_h, nan2);
+    v[6] = splash_nvfp4_pair_half((w1 >> 16) & 0xFFu, scale_h, nan2);
+    v[7] = splash_nvfp4_pair_half(w1 >> 24, scale_h, nan2);
+  }
+  half2 step(uint t) const {
+    const uint j = t & 6u;
+    const half2 a = v[j], b = v[j + 1];
+    return (t & 1u) ? half2(a.y, b.y) : half2(a.x, b.x);
+  }
+};
 
 // One tile of eight query rows x G heads over its split's run of its block
 // list (`list`, `count` entries), or with a null list over its history's
@@ -69,6 +141,9 @@ __attribute__((always_inline)) inline void sparse_tile(
     SplashAttentionTree tree, device const uint *attended, uint sg, uint lane,
     device const float *well_bias = nullptr, uint well_bias_stride = 0, uint first_row = 0) {
   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
+  constexpr bool Nvfp4 = is_same<CacheElement, SplashKvNvfp4>::value;
+  using Stored = typename SplashKvFormat<CacheElement>::Stored;
+  using Staged = typename SparseStageType<CacheElement>::type;
   constexpr uint G = QueryHeadsPerKVHead;
   constexpr uint SlotM = SPLASH_ATTENTION_TILE_ROWS * G;
   constexpr uint M = Rows * G;
@@ -161,13 +236,15 @@ __attribute__((always_inline)) inline void sparse_tile(
       // This lane's four score tokens page_token(fm, s): which rows attend
       // each, its key rows, and for INT8 its scales.
       bool2 allowed[4];
-      device const CacheElement *key_rows[4];
+      device const Stored *key_rows[4];
+      device const uchar *key_scale_rows[4];
       float key_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
       float value_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
       float bias_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       (void)bias_val;
       (void)well_bias;
       (void)well_bias_stride;
+      (void)key_scale_rows;
 #pragma unroll
       for (uint s = 0; s < 4; ++s) {
         const uint token = page_token(fm, s), slot_index = token / BlockTokens;
@@ -190,13 +267,19 @@ __attribute__((always_inline)) inline void sparse_tile(
                            valid && bias_active && ((entry >> tile_row.y) & 1u) && position < causal_end.y &&
                                (position < anchor.y || ((ancestors.y >> min(position - anchor.y, 31u)) & 1u)));
         key_rows[s] = nullptr;
+        key_scale_rows[s] = nullptr;
         if (valid && (entry & sg_row_mask) != 0) {
           const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[slot_index]);
           const uint page_token_index = scratch.places[slot_index] * BlockTokens + token % BlockTokens;
-          key_rows[s] = tensors.keys + ulong(page_token_index) * D;
-          if constexpr (Quantized) {
-            key_scale[s] = tensors.key_scales[page_token_index];
-            value_scale[s] = tensors.value_scales[page_token_index];
+          if constexpr (Nvfp4) {
+            key_rows[s] = tensors.keys + ulong(page_token_index) * (D / 2);
+            key_scale_rows[s] = tensors.key_scales + ulong(page_token_index) * (D / 16);
+          } else {
+            key_rows[s] = tensors.keys + ulong(page_token_index) * D;
+            if constexpr (Quantized) {
+              key_scale[s] = tensors.key_scales[page_token_index];
+              value_scale[s] = tensors.value_scales[page_token_index];
+            }
           }
         }
       }
@@ -216,24 +299,82 @@ __attribute__((always_inline)) inline void sparse_tile(
           qb[2 * p] = (w0 & 0xFFFFu) | ((w1 & 0xFFFFu) << 16);
           qb[2 * p + 1] = (w0 >> 16) | (w1 & 0xFFFF0000u);
         }
-        if (even_active) {
+        const uint dim_off = 64 * b + 8 * fn;
+        if constexpr (Quantized || Nvfp4) {
+          if (even_active && odd_active) {
+            KeyRun<CacheElement> r0{}, r1{}, r2{}, r3{};
+            if constexpr (Nvfp4) {
+              if (key_rows[0]) r0.load(key_rows[0] + dim_off / 2, key_scale_rows[0][dim_off / 16]);
+              if (key_rows[1]) r1.load(key_rows[1] + dim_off / 2, key_scale_rows[1][dim_off / 16]);
+              if (key_rows[2]) r2.load(key_rows[2] + dim_off / 2, key_scale_rows[2][dim_off / 16]);
+              if (key_rows[3]) r3.load(key_rows[3] + dim_off / 2, key_scale_rows[3][dim_off / 16]);
+            } else {
+              if (key_rows[0]) r0.load(key_rows[0] + dim_off);
+              if (key_rows[1]) r1.load(key_rows[1] + dim_off);
+              if (key_rows[2]) r2.load(key_rows[2] + dim_off);
+              if (key_rows[3]) r3.load(key_rows[3] + dim_off);
+            }
 #pragma unroll
-          for (uint s = 0; s < 2; ++s) {
-            KeyRun<CacheElement> run{};
-            if (key_rows[s]) run.load(key_rows[s] + 64 * b + 8 * fn);
+            for (uint t = 0; t < 8; ++t) {
+              const float2 q = bfloat_pair(qb[t]);
+              mma(scores[0], r0.step(t), q);
+              mma(scores[1], r1.step(t), q);
+              mma(scores[2], r2.step(t), q);
+              mma(scores[3], r3.step(t), q);
+            }
+          } else if (even_active) {
+            KeyRun<CacheElement> r0{}, r1{};
+            if constexpr (Nvfp4) {
+              if (key_rows[0]) r0.load(key_rows[0] + dim_off / 2, key_scale_rows[0][dim_off / 16]);
+              if (key_rows[1]) r1.load(key_rows[1] + dim_off / 2, key_scale_rows[1][dim_off / 16]);
+            } else {
+              if (key_rows[0]) r0.load(key_rows[0] + dim_off);
+              if (key_rows[1]) r1.load(key_rows[1] + dim_off);
+            }
 #pragma unroll
-            for (uint t = 0; t < 8; ++t)
-              mma(scores[s], run.step(t), bfloat_pair(qb[t]));
+            for (uint t = 0; t < 8; ++t) {
+              const float2 q = bfloat_pair(qb[t]);
+              mma(scores[0], r0.step(t), q);
+              mma(scores[1], r1.step(t), q);
+            }
+          } else {
+            KeyRun<CacheElement> r2{}, r3{};
+            if constexpr (Nvfp4) {
+              if (key_rows[2]) r2.load(key_rows[2] + dim_off / 2, key_scale_rows[2][dim_off / 16]);
+              if (key_rows[3]) r3.load(key_rows[3] + dim_off / 2, key_scale_rows[3][dim_off / 16]);
+            } else {
+              if (key_rows[2]) r2.load(key_rows[2] + dim_off);
+              if (key_rows[3]) r3.load(key_rows[3] + dim_off);
+            }
+#pragma unroll
+            for (uint t = 0; t < 8; ++t) {
+              const float2 q = bfloat_pair(qb[t]);
+              mma(scores[2], r2.step(t), q);
+              mma(scores[3], r3.step(t), q);
+            }
           }
-        }
-        if (odd_active) {
+        } else {
+          if (even_active) {
+            KeyRun<CacheElement> r0{}, r1{};
+            if (key_rows[0]) r0.load(key_rows[0] + dim_off);
+            if (key_rows[1]) r1.load(key_rows[1] + dim_off);
 #pragma unroll
-          for (uint s = 2; s < 4; ++s) {
-            KeyRun<CacheElement> run{};
-            if (key_rows[s]) run.load(key_rows[s] + 64 * b + 8 * fn);
+            for (uint t = 0; t < 8; ++t) {
+              const float2 q = bfloat_pair(qb[t]);
+              mma(scores[0], r0.step(t), q);
+              mma(scores[1], r1.step(t), q);
+            }
+          }
+          if (odd_active) {
+            KeyRun<CacheElement> r2{}, r3{};
+            if (key_rows[2]) r2.load(key_rows[2] + dim_off);
+            if (key_rows[3]) r3.load(key_rows[3] + dim_off);
 #pragma unroll
-            for (uint t = 0; t < 8; ++t)
-              mma(scores[s], run.step(t), bfloat_pair(qb[t]));
+            for (uint t = 0; t < 8; ++t) {
+              const float2 q = bfloat_pair(qb[t]);
+              mma(scores[2], r2.step(t), q);
+              mma(scores[3], r3.step(t), q);
+            }
           }
         }
       }
@@ -282,32 +423,106 @@ __attribute__((always_inline)) inline void sparse_tile(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (step_active) {
-      threadgroup const CacheElement *value_row = scratch.values + fm * N + 4 * fn;
-      if (even_active && odd_active) {
+      threadgroup const Staged *value_row = scratch.values + fm * N + 4 * fn;
+      if constexpr (is_same<Staged, int8_t>::value) {
+        if (even_active && odd_active) {
 #pragma unroll
-        for (uint d = 0; d < 32; ++d) {
-          ValueRun<CacheElement> run;
-          run.load(value_row + d * 8 * N);
-          mma(output[d], run.step(0), weights[0]);
-          mma(output[d], run.step(1), weights[1]);
-          mma(output[d], run.step(2), weights[2]);
-          mma(output[d], run.step(3), weights[3]);
-        }
-      } else if (even_active) {
+          for (uint d = 0; d < 32; d += 4) {
+            ValueRun<int8_t> r0, r1, r2, r3;
+            r0.load(value_row + d * 8 * N);
+            r1.load(value_row + (d + 1) * 8 * N);
+            r2.load(value_row + (d + 2) * 8 * N);
+            r3.load(value_row + (d + 3) * 8 * N);
+            mma(output[d], r0.step(0), weights[0]);
+            mma(output[d + 1], r1.step(0), weights[0]);
+            mma(output[d + 2], r2.step(0), weights[0]);
+            mma(output[d + 3], r3.step(0), weights[0]);
+            mma(output[d], r0.step(1), weights[1]);
+            mma(output[d + 1], r1.step(1), weights[1]);
+            mma(output[d + 2], r2.step(1), weights[1]);
+            mma(output[d + 3], r3.step(1), weights[1]);
+            mma(output[d], r0.step(2), weights[2]);
+            mma(output[d + 1], r1.step(2), weights[2]);
+            mma(output[d + 2], r2.step(2), weights[2]);
+            mma(output[d + 3], r3.step(2), weights[2]);
+            mma(output[d], r0.step(3), weights[3]);
+            mma(output[d + 1], r1.step(3), weights[3]);
+            mma(output[d + 2], r2.step(3), weights[3]);
+            mma(output[d + 3], r3.step(3), weights[3]);
+          }
+        } else if (even_active) {
 #pragma unroll
-        for (uint d = 0; d < 32; ++d) {
-          ValueRun<CacheElement> run;
-          run.load(value_row + d * 8 * N);
-          mma(output[d], run.step(0), weights[0]);
-          mma(output[d], run.step(1), weights[1]);
+          for (uint d = 0; d < 32; d += 4) {
+            ValueRun<int8_t> r0, r1, r2, r3;
+            r0.load(value_row + d * 8 * N);
+            r1.load(value_row + (d + 1) * 8 * N);
+            r2.load(value_row + (d + 2) * 8 * N);
+            r3.load(value_row + (d + 3) * 8 * N);
+            mma(output[d], r0.step(0), weights[0]);
+            mma(output[d + 1], r1.step(0), weights[0]);
+            mma(output[d + 2], r2.step(0), weights[0]);
+            mma(output[d + 3], r3.step(0), weights[0]);
+            mma(output[d], r0.step(1), weights[1]);
+            mma(output[d + 1], r1.step(1), weights[1]);
+            mma(output[d + 2], r2.step(1), weights[1]);
+            mma(output[d + 3], r3.step(1), weights[1]);
+          }
+        } else {
+#pragma unroll
+          for (uint d = 0; d < 32; d += 4) {
+            ValueRun<int8_t> r0, r1, r2, r3;
+            r0.load(value_row + d * 8 * N);
+            r1.load(value_row + (d + 1) * 8 * N);
+            r2.load(value_row + (d + 2) * 8 * N);
+            r3.load(value_row + (d + 3) * 8 * N);
+            mma(output[d], r0.step(2), weights[2]);
+            mma(output[d + 1], r1.step(2), weights[2]);
+            mma(output[d + 2], r2.step(2), weights[2]);
+            mma(output[d + 3], r3.step(2), weights[2]);
+            mma(output[d], r0.step(3), weights[3]);
+            mma(output[d + 1], r1.step(3), weights[3]);
+            mma(output[d + 2], r2.step(3), weights[3]);
+            mma(output[d + 3], r3.step(3), weights[3]);
+          }
         }
       } else {
+        if (even_active && odd_active) {
 #pragma unroll
-        for (uint d = 0; d < 32; ++d) {
-          ValueRun<CacheElement> run;
-          run.load(value_row + d * 8 * N);
-          mma(output[d], run.step(2), weights[2]);
-          mma(output[d], run.step(3), weights[3]);
+          for (uint d = 0; d < 32; d += 2) {
+            ValueRun<Staged> r0, r1;
+            r0.load(value_row + d * 8 * N);
+            r1.load(value_row + (d + 1) * 8 * N);
+            mma(output[d], r0.step(0), weights[0]);
+            mma(output[d + 1], r1.step(0), weights[0]);
+            mma(output[d], r0.step(1), weights[1]);
+            mma(output[d + 1], r1.step(1), weights[1]);
+            mma(output[d], r0.step(2), weights[2]);
+            mma(output[d + 1], r1.step(2), weights[2]);
+            mma(output[d], r0.step(3), weights[3]);
+            mma(output[d + 1], r1.step(3), weights[3]);
+          }
+        } else if (even_active) {
+#pragma unroll
+          for (uint d = 0; d < 32; d += 2) {
+            ValueRun<Staged> r0, r1;
+            r0.load(value_row + d * 8 * N);
+            r1.load(value_row + (d + 1) * 8 * N);
+            mma(output[d], r0.step(0), weights[0]);
+            mma(output[d + 1], r1.step(0), weights[0]);
+            mma(output[d], r0.step(1), weights[1]);
+            mma(output[d + 1], r1.step(1), weights[1]);
+          }
+        } else {
+#pragma unroll
+          for (uint d = 0; d < 32; d += 2) {
+            ValueRun<Staged> r0, r1;
+            r0.load(value_row + d * 8 * N);
+            r1.load(value_row + (d + 1) * 8 * N);
+            mma(output[d], r0.step(2), weights[2]);
+            mma(output[d + 1], r1.step(2), weights[2]);
+            mma(output[d], r0.step(3), weights[3]);
+            mma(output[d + 1], r1.step(3), weights[3]);
+          }
         }
       }
     }

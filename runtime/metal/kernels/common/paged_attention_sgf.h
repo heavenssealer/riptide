@@ -139,6 +139,17 @@ template <> struct ValueRun<bfloat> {
                  : bfloat_halves(words.z, words.w, s & 1);
   }
 };
+template <> struct ValueRun<half> {
+  half4 lo, hi;
+  void load(threadgroup const half *values) {
+    lo = reinterpret_cast<threadgroup const half4 *>(values)[0];
+    hi = reinterpret_cast<threadgroup const half4 *>(values)[1];
+  }
+  half2 step(uint s) const {
+    const half4 w = s < 2 ? lo : hi;
+    return (s & 1) ? half2(w.y, w.w) : half2(w.x, w.z);
+  }
+};
 
 // Whether a row sees `token`: inside [start, limit) and, in a tree
 // (SplashAttentionTree), not a row of the block off the row's path, as
@@ -262,23 +273,50 @@ __attribute__((always_inline)) inline void tile(
     for (uint s = 0; s < 4; ++s)
       scores[s] = float2(0.0f);
 #pragma unroll
-    for (uint b = 0; b < D / 64; ++b)
+    for (uint b = 0; b < D / 64; ++b) {
+      if constexpr (is_same<CacheElement, int8_t>::value && D == 256) {
+        KeyRun<int8_t> r0, r1, r2, r3;
+        r0.load(keys + page_token(fm, 0) * D + 64 * b + 8 * fn);
+        r1.load(keys + page_token(fm, 1) * D + 64 * b + 8 * fn);
+        r2.load(keys + page_token(fm, 2) * D + 64 * b + 8 * fn);
+        r3.load(keys + page_token(fm, 3) * D + 64 * b + 8 * fn);
 #pragma unroll
-      for (uint s = 0; s < 4; ++s) {
-        if constexpr (Packed) {
-          KeyRun<bfloat> run;
-          run.load(kv_stage + page_token(fm, s) * D + 64 * b + 8 * fn);
+        for (uint t = 0; t < 8; ++t) {
+          const float2 q = bfloat_pair(queries[(b * 8 + t) * 32 + lane]);
+          mma(scores[0], r0.step(t), q);
+          mma(scores[1], r1.step(t), q);
+          mma(scores[2], r2.step(t), q);
+          mma(scores[3], r3.step(t), q);
+        }
+      } else if constexpr (is_same<CacheElement, int8_t>::value) {
 #pragma unroll
-          for (uint t = 0; t < 8; ++t)
-            mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
-        } else {
-          KeyRun<CacheElement> run;
+        for (uint s = 0; s < 4; ++s) {
+          KeyRun<int8_t> run;
           run.load(keys + page_token(fm, s) * D + 64 * b + 8 * fn);
 #pragma unroll
           for (uint t = 0; t < 8; ++t)
             mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
         }
+      } else {
+#pragma unroll
+        for (uint s0 = 0; s0 < 4; s0 += 2) {
+          KeyRun<bfloat> r0, r1;
+          if constexpr (Packed) {
+            r0.load(kv_stage + page_token(fm, s0) * D + 64 * b + 8 * fn);
+            r1.load(kv_stage + page_token(fm, s0 + 1) * D + 64 * b + 8 * fn);
+          } else {
+            r0.load(keys + page_token(fm, s0) * D + 64 * b + 8 * fn);
+            r1.load(keys + page_token(fm, s0 + 1) * D + 64 * b + 8 * fn);
+          }
+#pragma unroll
+          for (uint t = 0; t < 8; ++t) {
+            const float2 q = bfloat_pair(queries[(b * 8 + t) * 32 + lane]);
+            mma(scores[s0], r0.step(t), q);
+            mma(scores[s0 + 1], r1.step(t), q);
+          }
+        }
       }
+    }
 
     // Online softmax, as splash_attention_page_softmax: key scale, then
     // 1/sqrt(D); masked tokens never contribute, whatever their cache holds.
@@ -350,26 +388,73 @@ __attribute__((always_inline)) inline void tile(
       threadgroup_barrier(mem_flags::mem_threadgroup);
       threadgroup const bfloat *value_row = kv_stage + fm * N + 4 * fn;
 #pragma unroll
+      for (uint d = 0; d < D / 8; d += 2) {
+        ValueRun<bfloat> r0, r1;
+        r0.load(value_row + d * 8 * N);
+        r1.load(value_row + (d + 1) * 8 * N);
+        mma(output[d], r0.step(0), weights[0]);
+        mma(output[d + 1], r1.step(0), weights[0]);
+        mma(output[d], r0.step(1), weights[1]);
+        mma(output[d + 1], r1.step(1), weights[1]);
+        mma(output[d], r0.step(2), weights[2]);
+        mma(output[d + 1], r1.step(2), weights[2]);
+        mma(output[d], r0.step(3), weights[3]);
+        mma(output[d + 1], r1.step(3), weights[3]);
+      }
+      if (page + 1 < page_end)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if constexpr (is_same<CacheElement, int8_t>::value && D == 256) {
+      device const int8_t *value_row = values + fm * N + 4 * fn;
+#pragma unroll
+      for (uint d = 0; d < D / 8; d += 4) {
+        ValueRun<int8_t> r0, r1, r2, r3;
+        r0.load(value_row + d * 8 * N);
+        r1.load(value_row + (d + 1) * 8 * N);
+        r2.load(value_row + (d + 2) * 8 * N);
+        r3.load(value_row + (d + 3) * 8 * N);
+        mma(output[d], r0.step(0), weights[0]);
+        mma(output[d + 1], r1.step(0), weights[0]);
+        mma(output[d + 2], r2.step(0), weights[0]);
+        mma(output[d + 3], r3.step(0), weights[0]);
+        mma(output[d], r0.step(1), weights[1]);
+        mma(output[d + 1], r1.step(1), weights[1]);
+        mma(output[d + 2], r2.step(1), weights[1]);
+        mma(output[d + 3], r3.step(1), weights[1]);
+        mma(output[d], r0.step(2), weights[2]);
+        mma(output[d + 1], r1.step(2), weights[2]);
+        mma(output[d + 2], r2.step(2), weights[2]);
+        mma(output[d + 3], r3.step(2), weights[2]);
+        mma(output[d], r0.step(3), weights[3]);
+        mma(output[d + 1], r1.step(3), weights[3]);
+        mma(output[d + 2], r2.step(3), weights[3]);
+        mma(output[d + 3], r3.step(3), weights[3]);
+      }
+    } else if constexpr (is_same<CacheElement, int8_t>::value) {
+      device const int8_t *value_row = values + fm * N + 4 * fn;
+#pragma unroll
       for (uint d = 0; d < D / 8; ++d) {
-        ValueRun<bfloat> run;
+        ValueRun<int8_t> run;
         run.load(value_row + d * 8 * N);
         mma(output[d], run.step(0), weights[0]);
         mma(output[d], run.step(1), weights[1]);
         mma(output[d], run.step(2), weights[2]);
         mma(output[d], run.step(3), weights[3]);
       }
-      if (page + 1 < page_end)
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
       device const CacheElement *value_row = values + fm * N + 4 * fn;
 #pragma unroll
-      for (uint d = 0; d < D / 8; ++d) {
-        ValueRun<CacheElement> run;
-        run.load(value_row + d * 8 * N);
-        mma(output[d], run.step(0), weights[0]);
-        mma(output[d], run.step(1), weights[1]);
-        mma(output[d], run.step(2), weights[2]);
-        mma(output[d], run.step(3), weights[3]);
+      for (uint d = 0; d < D / 8; d += 2) {
+        ValueRun<CacheElement> r0, r1;
+        r0.load(value_row + d * 8 * N);
+        r1.load(value_row + (d + 1) * 8 * N);
+        mma(output[d], r0.step(0), weights[0]);
+        mma(output[d + 1], r1.step(0), weights[0]);
+        mma(output[d], r0.step(1), weights[1]);
+        mma(output[d + 1], r1.step(1), weights[1]);
+        mma(output[d], r0.step(2), weights[2]);
+        mma(output[d + 1], r1.step(2), weights[2]);
+        mma(output[d], r0.step(3), weights[3]);
+        mma(output[d + 1], r1.step(3), weights[3]);
       }
     }
   }

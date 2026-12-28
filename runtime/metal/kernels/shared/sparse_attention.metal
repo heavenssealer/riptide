@@ -306,6 +306,7 @@ SGF_SPARSE_SPLITS(q8, _kv2_g12_vt, 2, 12, int8_t)
 SGF_SPARSE_SPLITS(bf16, _kv2_g12_vt, 2, 12, bfloat)
 SGF_SPARSE_SPLITS(q8, _kv2_g8_vt, 2, 8, int8_t)
 SGF_SPARSE_SPLITS(bf16, _kv2_g8_vt, 2, 8, bfloat)
+SGF_SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, SplashKvNvfp4)
 #undef SGF_SPARSE_SPLITS
 #undef SGF_SPARSE_LOCATED_SPLIT
 #undef SGF_SPARSE_SPLIT

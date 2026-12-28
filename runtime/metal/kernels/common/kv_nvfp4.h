@@ -118,3 +118,22 @@ inline void splash_nvfp4_expand(uint2 codes, uint scale_byte, thread uint4 &low,
                splash_nvfp4_pair_word((w1 >> 16) & 0xFFu, scaled, nan2),
                splash_nvfp4_pair_word(w1 >> 24, scaled, nan2));
 }
+
+// Signed E2M1 magnitudes in IEEE half: every finite NVFP4 product lies in
+// [2^-10, 2688] with at most 7 significant bits, so half (11-bit significand,
+// normal range [2^-14, 65504]) represents every NVFP4 value bit-for-bit
+// identically to BF16 while enabling 2x-throughput half8x8 x float8x8 MMA on
+// Apple7/8.
+constant half SplashNvfp4HalfLut[16] = {
+    0.0h, 0.5h, 1.0h, 1.5h, 2.0h, 3.0h, 4.0h, 6.0h,
+    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h,
+};
+
+inline half splash_nvfp4_half_scale(uint scale_byte) {
+  return as_type<half>(ushort((scale_byte & 0x7Fu) << 7)) * half(256.0h);
+}
+
+inline half2 splash_nvfp4_pair_half(uint byte, half scale_h, ushort2 nan2) {
+  const half2 v = half2(SplashNvfp4HalfLut[byte & 0xFu], SplashNvfp4HalfLut[byte >> 4]) * scale_h;
+  return as_type<half2>(as_type<ushort2>(v) | nan2);
+}
