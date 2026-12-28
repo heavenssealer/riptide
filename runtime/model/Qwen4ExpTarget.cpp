@@ -209,21 +209,24 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
-  ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                step.rows, combines ? h.branch : metal::MetalBuffer{},
-                                {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(step.rows));
+  const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
+  ops::PreparedInput normPrepared = ops::HyperConnection::addNorm(
+      step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows,
+      combines ? h.branch : metal::MetalBuffer{}, {h.normPartials, h.normCounters},
+      operators_.hyperNormGroupRows(step.rows), scratch, downPlan.input());
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
-  const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
   const bool lowTableInDown =
       step.decode && upPlan.input() == ops::LinearInput::Table16F && hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
       ops::Linear::takesHyperLowTable16F(downPlan, hyper.down);
   if (lowTableInDown) {
-    linear.addHyperLowTable16F(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
-                               downPlan, h.lowTable, h.lowSums);
+    linear.addHyperLowTable16F(step.graph,
+                               {.input = h.normalized, .output = h.low, .scratch = scratch,
+                                .prepared = std::move(normPrepared)},
+                               hyper.down, downPlan, h.lowTable, h.lowSums);
     ops::LinearScratch upScratch = scratch;
     upScratch.input = h.lowTable;
     upScratch.sums = h.lowSums;
@@ -234,7 +237,9 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   } else {
     const bool lowInDown =
         upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
-    linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
+    linear.add(step.graph,
+               {.input = h.normalized, .output = h.low, .scratch = scratch, .prepared = std::move(normPrepared)},
+               hyper.down,
                lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
     ops::PreparedInput prepared =
         lowInDown ? ops::PreparedInput{}

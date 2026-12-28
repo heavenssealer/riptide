@@ -413,18 +413,20 @@ ops::PreparedInput Qwen4MtpDraft::addMix(metal::CommandGraph &graph, const Qwen4
   const ops::HyperShape hs = hyperShape(layout_);
   const ops::LinearScratch ls{
       scratch_.linearInput, scratch_.linearSums, scratch_.linearPartials, scratch_.linearCounters, {}};
-  ops::HyperConnection::addNorm(graph, scratch_.streams, hyper.norm, hyper.inject, scratch_.normalized,
-                                scratch_.weights, hs, rows, combines ? scratch_.branch : metal::MetalBuffer{},
-                                {scratch_.hyperNormPartials, scratch_.hyperNormCounters},
-                                operators_.hyperNormGroupRows(rows));
   const ops::LinearPlan downPlan = lin.plan(hyper.down, rows);
   const ops::LinearPlan upPlan = lin.plan(hyper.up, rows);
+  ops::PreparedInput normPrepared = ops::HyperConnection::addNorm(
+      graph, scratch_.streams, hyper.norm, hyper.inject, scratch_.normalized, scratch_.weights, hs, rows,
+      combines ? scratch_.branch : metal::MetalBuffer{}, {scratch_.hyperNormPartials, scratch_.hyperNormCounters},
+      operators_.hyperNormGroupRows(rows), ls, downPlan.input());
   const bool lowTableInDown = upPlan.input() == ops::LinearInput::Table16F &&
                               hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
                               ops::Linear::takesHyperLowTable16F(downPlan, hyper.down);
   if (lowTableInDown) {
-    lin.addHyperLowTable16F(graph, {.input = scratch_.normalized, .output = scratch_.low, .scratch = ls}, hyper.down,
-                            downPlan, scratch_.lowTable, scratch_.lowSums);
+    lin.addHyperLowTable16F(graph,
+                            {.input = scratch_.normalized, .output = scratch_.low, .scratch = ls,
+                             .prepared = std::move(normPrepared)},
+                            hyper.down, downPlan, scratch_.lowTable, scratch_.lowSums);
     ops::LinearScratch upLs = ls;
     upLs.input = scratch_.lowTable;
     upLs.sums = scratch_.lowSums;
@@ -434,7 +436,10 @@ ops::PreparedInput Qwen4MtpDraft::addMix(metal::CommandGraph &graph, const Qwen4
             hyper.up, upPlan);
   } else {
     const bool lowInDown = upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
-    lin.add(graph, {.input = scratch_.normalized, .output = scratch_.low, .scratch = ls}, hyper.down,
+    lin.add(graph,
+            {.input = scratch_.normalized, .output = scratch_.low, .scratch = ls,
+             .prepared = std::move(normPrepared)},
+            hyper.down,
             lowInDown ? lin.plan(hyper.down, rows, ops::LinearEpilogue::HyperLow) : downPlan);
     ops::PreparedInput prepared =
         lowInDown ? ops::PreparedInput{}

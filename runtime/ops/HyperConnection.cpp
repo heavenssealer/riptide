@@ -3,8 +3,10 @@
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -39,9 +41,11 @@ void requireLoopShape(HyperShape shape) {
 
 } // namespace
 
-std::string hyperNormKernel(uint32_t groupRows, uint32_t hidden, bool combines) {
+std::string hyperNormKernel(uint32_t groupRows, uint32_t hidden, bool combines, bool table16f) {
   return std::string(combines ? "hyper_connection_combine_norm_" : "hyper_connection_norm_") +
-         (groupRows ? "streams" + std::to_string(groupRows) + "_" : std::string("loaded_")) + std::to_string(hidden);
+         (groupRows ? (table16f ? "table16f_streams" : "streams") + std::to_string(groupRows) + "_"
+                    : std::string("loaded_")) +
+         std::to_string(hidden);
 }
 
 uint32_t HyperConnection::normGroupRows(uint32_t rows, uint32_t cores, uint32_t rowThreadgroupsPerCore) noexcept {
@@ -58,10 +62,11 @@ void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer emb
             {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
 }
 
-void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
-                              metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                              HyperShape shape, uint32_t rows, metal::MetalBuffer branch,
-                              const HyperNormScratch &scratch, uint32_t groupRows) {
+PreparedInput HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
+                                       metal::MetalBuffer inject, metal::MetalBuffer normalized,
+                                       metal::MetalBuffer weights, HyperShape shape, uint32_t rows,
+                                       metal::MetalBuffer branch, const HyperNormScratch &scratch, uint32_t groupRows,
+                                       LinearScratch linearScratch, LinearInput layout) {
   requireShape(shape);
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
@@ -79,7 +84,7 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
   std::vector<metal::MetalBuffer> bindings{std::move(streams),
                                            norm.buffer,
                                            injects ? inject : norm.buffer,
-                                           std::move(normalized),
+                                           normalized,
                                            injects || combines ? weights : norm.buffer,
                                            combines ? branch : norm.buffer};
   // Decode's few rows run a threadgroup per stream of groupRows rows, the
@@ -87,7 +92,7 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
   if (rows > HYPER_CONNECTION_NORM_STREAM_ROWS) {
     graph.add(hyperNormKernel(0, shape.hidden, combines), std::move(bindings), hyperParams(shape, rows, injects),
               {rows, 1, 1}, {kThreads, 1, 1});
-    return;
+    return {};
   }
   if (!groupRows || groupRows > HYPER_CONNECTION_NORM_GROUP_ROWS)
     throw std::invalid_argument("invalid hyper-connection norm group rows");
@@ -97,9 +102,21 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
   }
   bindings.push_back(injects ? scratch.partials : norm.buffer);
   bindings.push_back(injects ? scratch.counters : norm.buffer);
-  graph.add(hyperNormKernel(groupRows, shape.hidden, combines), std::move(bindings),
+  static const bool table16fEnabled = [] {
+    const char *v = std::getenv("SPLASH_HYPER_NORM_TABLE16F");
+    return !v || std::string_view(v) != "0";
+  }();
+  const bool writeTable16F = table16fEnabled && layout == LinearInput::Table16F;
+  if (writeTable16F) {
+    requireTableScratch(linearScratch, layout, shape.width(), rows);
+    bindings.push_back(std::move(linearScratch.input));
+    bindings.push_back(std::move(linearScratch.sums));
+  }
+  graph.add(hyperNormKernel(groupRows, shape.hidden, combines, writeTable16F), std::move(bindings),
             hyperParams(shape, rows, injects), {shape.streams, (rows + groupRows - 1) / groupRows, 1},
             {kThreads, 1, 1});
+  if (writeTable16F) return {std::move(normalized), layout};
+  return {};
 }
 
 PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape,

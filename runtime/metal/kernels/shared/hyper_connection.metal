@@ -144,12 +144,13 @@ inline void hyper_norm_loaded_row(device float *streams, device const float *nor
 // Vectorized with kVec-wide coalesced loads/stores and streaming `inject`
 // after the RMS barrier to halve register pressure on Apple7/8 while keeping
 // exact identical arithmetic order across kRows = 1 and kRows = 2.
-template <uint kNormHidden, bool kCombines, uint kRows>
+template <uint kNormHidden, bool kCombines, uint kRows, bool kWriteTable16F = false>
 inline void hyper_norm_stream_rows(device float *streams, device const float *norm, device const float *inject,
                                    device bfloat *normalized, device float *weights, device const bfloat *branch,
                                    device coherent(device) float *partials, device atomic_uint *counters,
-                                   constant HyperConnectionParams &p, uint s, uint group, uint tid, uint lane,
-                                   uint sg, threadgroup float *scratch, threadgroup uint *arrival) {
+                                   device float *table, device float *sums, constant HyperConnectionParams &p, uint s,
+                                   uint group, uint tid, uint lane, uint sg, threadgroup float *scratch,
+                                   threadgroup uint *arrival) {
 #pragma clang fp reassociate(off) contract(off)
   constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread, stream and row
   constexpr uint kVec = (kNormValues % 4 == 0) ? 4 : 2;
@@ -207,13 +208,37 @@ inline void hyper_norm_stream_rows(device float *streams, device const float *no
     const float scale = rsqrt(total / kNormHidden + kRmsEpsilon);
     device vec<bfloat, kVec> *ov =
         reinterpret_cast<device vec<bfloat, kVec> *>(normalized + ulong(first_row + r) * width + stream_off);
+    const uint row = first_row + r;
+    device float *t_row = kWriteTable16F ? (table + ulong(row / gguf_sg::kRows) * width * gguf_sg::kRows) : nullptr;
+    device float *s_row =
+        kWriteTable16F ? (sums + ulong(row / gguf_sg::kRows) * gguf_sg::Table16F::sums_per_tile(width)) : nullptr;
+    const uint row_in_tile = row % gguf_sg::kRows;
 #pragma unroll
     for (uint i = 0; i < kVecs; ++i) {
       vec<float, kVec> v;
 #pragma unroll
       for (uint e = 0; e < kVec; ++e) v[e] = xs[r][i][e] * scale * ns[i][e];
       xs[r][i] = v;
-      ov[i * kRowThreads + tid] = vec<bfloat, kVec>(v);
+      const vec<bfloat, kVec> bv = vec<bfloat, kVec>(v);
+      ov[i * kRowThreads + tid] = bv;
+      if constexpr (kWriteTable16F) {
+        if constexpr (kVec == 4) {
+          const uint p_lo = as_type<uint>(vec<bfloat, 2>(bv[0], bv[1]));
+          const uint p_hi = as_type<uint>(vec<bfloat, 2>(bv[2], bv[3]));
+          const uint base_span = s * (kNormHidden / 64) + (i * kSimdgroups + sg) * 2;
+          const uint lo0 = simd_shuffle(p_lo, lane >> 1);
+          const uint hi0 = simd_shuffle(p_hi, lane >> 1);
+          const vec<bfloat, 2> b0 = as_type<vec<bfloat, 2>>((lane & 1) ? hi0 : lo0);
+          gguf_sg::Table16F::write(t_row, s_row, width, base_span, row_in_tile, lane, b0.x, b0.y);
+          const uint lo1 = simd_shuffle(p_lo, 16u + (lane >> 1));
+          const uint hi1 = simd_shuffle(p_hi, 16u + (lane >> 1));
+          const vec<bfloat, 2> b1 = as_type<vec<bfloat, 2>>((lane & 1) ? hi1 : lo1);
+          gguf_sg::Table16F::write(t_row, s_row, width, base_span + 1, row_in_tile, lane, b1.x, b1.y);
+        } else {
+          const uint span = s * (kNormHidden / 64) + i * kSimdgroups + sg;
+          gguf_sg::Table16F::write(t_row, s_row, width, span, row_in_tile, lane, bv[0], bv[1]);
+        }
+      }
     }
   }
   if (!p.inject) return;
@@ -276,9 +301,21 @@ inline void hyper_norm_stream_rows(device float *streams, device const float *no
       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                      \
     threadgroup float scratch[kSimdgroups * kStreams * rows];                                                     \
     threadgroup uint arrival[1];                                                                                  \
-    hyper_norm_stream_rows<hidden, combines, rows>(streams, norm, inject, normalized, weights, branch, partials,  \
-                                                   counters, p, group.x, group.y, tid, lane, sg, scratch,         \
-                                                   arrival);                                                      \
+    hyper_norm_stream_rows<hidden, combines, rows, false>(streams, norm, inject, normalized, weights, branch,     \
+                                                          partials, counters, nullptr, nullptr, p, group.x,       \
+                                                          group.y, tid, lane, sg, scratch, arrival);              \
+  }                                                                                                               \
+  kernel void name##_table16f_streams##rows##_##hidden(                                                         \
+      HYPER_NORM_ARGUMENTS, device coherent(device) float *partials [[buffer(6)]],                                \
+      device atomic_uint *counters [[buffer(7)]], device float *table [[buffer(8)]],                              \
+      device float *sums [[buffer(9)]], constant HyperConnectionParams &p [[buffer(10)]],                         \
+      uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                     \
+      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                      \
+    threadgroup float scratch[kSimdgroups * kStreams * rows];                                                     \
+    threadgroup uint arrival[1];                                                                                  \
+    hyper_norm_stream_rows<hidden, combines, rows, true>(streams, norm, inject, normalized, weights, branch,      \
+                                                         partials, counters, table, sums, p, group.x, group.y,    \
+                                                         tid, lane, sg, scratch, arrival);                        \
   }
 
 #define HYPER_NORM_KERNEL_PAIR(name, hidden, combines)                                                          \

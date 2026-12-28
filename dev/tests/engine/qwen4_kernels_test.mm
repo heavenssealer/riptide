@@ -357,6 +357,62 @@ void hyperTableTest(MetalBackend &backend) {
   check(sameTables(mixRef, mixGot), "hyper mix table: table and sums as the prepare's");
 }
 
+void hyperNormTable16FTest(MetalBackend &backend) {
+  std::mt19937 rng(47);
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer buffer = scratch(backend, bytes);
+    std::memset(buffer.contents(), 0, bytes);
+    return buffer;
+  };
+  const auto same = [](const MetalBuffer &a, const MetalBuffer &b) {
+    return a.sizeBytes() == b.sizeBytes() && !std::memcmp(a.contents(), b.contents(), a.sizeBytes());
+  };
+  const ops::HyperNormScratch norms = normScratch(backend);
+  bool ok = true;
+  for (const uint32_t hidden : kNormWidths) {
+    const uint32_t streams = kStreams, rank = kRank, width = hidden * streams;
+    const ops::HyperShape shape{hidden, streams, rank};
+    std::vector<float> normPlus = randoms(rng, width, 0.3f);
+    for (float &v : normPlus) v += 1.0f;
+    const NormWeights nw{upload(backend, normPlus), true};
+    const MetalBuffer inject = upload(backend, randoms(rng, streams * width, 0.02f));
+    for (const uint32_t rows : {8u, 16u, 24u, 32u}) {
+      const uint32_t lanes = (rows + 7u) / 8u;
+      const auto x = randoms(rng, rows * width, 1.5f);
+      const auto before = randoms(rng, rows * streams, 0.5f);
+      const MetalBuffer branches = upload(backend, bf16s(randoms(rng, rows * hidden, 1.0f)));
+      for (const bool combines : {false, true}) {
+        for (const uint32_t group : {1u, 2u}) {
+          MetalBuffer sRef = upload(backend, x), sGot = upload(backend, x);
+          MetalBuffer wRef = upload(backend, before), wGot = upload(backend, before);
+          MetalBuffer nRef = zeroed(uint64_t{rows} * width * 2), nGot = zeroed(uint64_t{rows} * width * 2);
+          ops::LinearScratch tRef{zeroed(ops::tableBytes(width, rows, ops::LinearInput::Table16F)),
+                                  zeroed(ops::tableSumsBytes(ops::LinearInput::Table16F, width, rows)), {}, {}};
+          ops::LinearScratch tGot{zeroed(ops::tableBytes(width, rows, ops::LinearInput::Table16F)),
+                                  zeroed(ops::tableSumsBytes(ops::LinearInput::Table16F, width, rows)), {}, {}};
+          CommandGraph graph;
+          const MetalBuffer br = combines ? branches : MetalBuffer{};
+          ops::HyperConnection::addNorm(graph, sRef, nw, inject, nRef, wRef, shape, rows, br, norms, group);
+          graph.add("decode_linear_gguf_prepare_f", {nRef, tRef.input, tRef.sums}, width, {width / 32, lanes, 1},
+                    {128, 1, 1});
+          const ops::PreparedInput got = ops::HyperConnection::addNorm(
+              graph, sGot, nw, inject, nGot, wGot, shape, rows, br, norms, group, tGot, ops::LinearInput::Table16F);
+          run(backend, graph);
+          const bool match = got.layout == ops::LinearInput::Table16F && got.source.sameView(nGot) &&
+                             same(sRef, sGot) && same(nRef, nGot) && same(wRef, wGot) &&
+                             same(tRef.input, tGot.input) && same(tRef.sums, tGot.sums);
+          ok &= match;
+          if (!match)
+            std::cout << "  hyper norm table16f mismatch at hidden=" << hidden << " rows=" << rows
+                      << " combines=" << combines << " group=" << group << '\n';
+        }
+      }
+    }
+  }
+  check(ok, "hyper norm table16f: streams, normalized, weights, table and sums bit for bit the prepare's");
+  check(countersZero(norms), "hyper norm table16f: counters at zero");
+}
+
 // The norm's kernels (kernels/shared/hyper_connection.metal):
 // ops::HyperConnection::addNorm runs a mix of up to
 // HYPER_CONNECTION_NORM_STREAM_ROWS rows on a threadgroup per stream of one or
@@ -3590,6 +3646,7 @@ int main(int argc, const char *argv[]) {
           hyperNormKernelsTest(backend, true, hidden);
           hyperCombineNormTest(backend, true, hidden);
         }
+        hyperNormTable16FTest(backend);
         hyperLowTest(backend, true);
         hyperMixUpTest(backend, true);
         moeCombineVecTest(backend, true);
@@ -3597,6 +3654,7 @@ int main(int argc, const char *argv[]) {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
         hyperTableTest(backend);
+        hyperNormTable16FTest(backend);
         for (const uint32_t hidden : kNormWidths) {
           hyperNormKernelsTest(backend, exact, hidden);
           hyperCombineNormTest(backend, exact, hidden);
