@@ -224,6 +224,74 @@ kernel void mtp_attention_bf16(device const bfloat *queries [[buffer(0)]],
   output[(ulong(row) * p.q_heads + qh) * D + tid] = bfloat(norm_out * mtp_sigmoid(gate));
 }
 
+// Fast zero-barrier 1-simdgroup causal GQA attention for head_dim == 256.
+// One simdgroup (32 threads) per (q_head, row): each lane holds 8 dims (two bfloat4 = 16 B)
+// in registers and reduces Q.K via a single hardware simd_sum with zero threadgroup barriers.
+kernel void mtp_attention_bf16_sg32(device const bfloat *queries [[buffer(0)]],
+                                    device const bfloat *qkv [[buffer(1)]],
+                                    device const bfloat *kv_k [[buffer(2)]],
+                                    device const bfloat *kv_v [[buffer(3)]],
+                                    device bfloat *output [[buffer(4)]],
+                                    constant MtpAttnParams &p [[buffer(5)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+  const uint qh = group.x;
+  const uint row = group.y;
+  if (row >= p.rows || qh >= p.q_heads) return;
+
+  constexpr uint D = 256;
+  const uint gqa_group = p.q_heads / p.kv_heads;
+  const uint kh = qh / gqa_group;
+
+  const uint valid_total = min(p.kv_len_before + row + 1, p.ring_capacity);
+  const uint start_pos = (p.write_pos + row + 1 + p.ring_capacity - valid_total) % p.ring_capacity;
+
+  device const bfloat4 *q_ptr =
+      reinterpret_cast<device const bfloat4 *>(queries + (ulong(row) * p.q_heads + qh) * D) + lane * 2;
+  const float4 q0 = float4(q_ptr[0]);
+  const float4 q1 = float4(q_ptr[1]);
+
+  float running_max = -INFINITY;
+  float running_sum = 0.0f;
+  float4 acc0 = float4(0.0f);
+  float4 acc1 = float4(0.0f);
+
+  for (uint step = 0; step < valid_total; ++step) {
+    const uint slot = (start_pos + step) % p.ring_capacity;
+    const ulong kv_off = (ulong(slot) * p.kv_heads + kh) * D;
+    device const bfloat4 *k_ptr = reinterpret_cast<device const bfloat4 *>(kv_k + kv_off) + lane * 2;
+    device const bfloat4 *v_ptr = reinterpret_cast<device const bfloat4 *>(kv_v + kv_off) + lane * 2;
+    const float4 k0 = float4(k_ptr[0]);
+    const float4 k1 = float4(k_ptr[1]);
+    const float4 v0 = float4(v_ptr[0]);
+    const float4 v1 = float4(v_ptr[1]);
+
+    const float total_dot = simd_sum(dot(q0, k0) + dot(q1, k1));
+    const float score = total_dot * p.scale;
+    const float new_max = max(running_max, score);
+    const float old_scale = exp(running_max - new_max);
+    const float cur_weight = exp(score - new_max);
+    running_sum = running_sum * old_scale + cur_weight;
+    acc0 = acc0 * old_scale + cur_weight * v0;
+    acc1 = acc1 * old_scale + cur_weight * v1;
+    running_max = new_max;
+  }
+
+  const float inv_sum = running_sum > 0.0f ? (1.0f / running_sum) : 0.0f;
+  const uint q_stride = 2 * D;
+  const uint packed_stride = p.q_heads * q_stride + 2 * p.kv_heads * D;
+  device const bfloat4 *g_ptr =
+      reinterpret_cast<device const bfloat4 *>(qkv + ulong(row) * packed_stride + qh * q_stride + D) + lane * 2;
+  const float4 g0 = float4(g_ptr[0]);
+  const float4 g1 = float4(g_ptr[1]);
+  const float4 s0 = 1.0f / (1.0f + exp(-g0));
+  const float4 s1 = 1.0f / (1.0f + exp(-g1));
+  device bfloat4 *out_ptr =
+      reinterpret_cast<device bfloat4 *>(output + (ulong(row) * p.q_heads + qh) * D) + lane * 2;
+  out_ptr[0] = bfloat4((acc0 * inv_sum) * s0);
+  out_ptr[1] = bfloat4((acc1 * inv_sum) * s1);
+}
+
 // Copy retained rows from fp32 target streams into compact bf16 ring buffer.
 // One threadgroup per retained slot (up to max_rows), 256 threads per group.
 kernel void mtp_capture_streams(device const float *streams [[buffer(0)]],
@@ -260,42 +328,59 @@ kernel void mtp_copy_row_f32_to_bf16(device const float *src [[buffer(0)]],
 }
 
 // Two-stage GPU argmax over fp32 logits[vocab_size]:
-// Stage 1: `shards` threadgroups of 256 threads find local (val, id).
+// Stage 1: `shards` threadgroups of 256 threads scan vectorized float4 chunks and reduce via simd_max.
 kernel void mtp_argmax_sharded(device const float *logits [[buffer(0)]],
                                device float *partial_vals [[buffer(1)]],
                                device uint *partial_ids [[buffer(2)]],
                                constant MtpArgmaxParams &p [[buffer(3)]],
                                uint group [[threadgroup_position_in_grid]],
-                               uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float s_val[kMtpThreads];
-  threadgroup uint s_id[kMtpThreads];
-  const uint stride = p.shards * kMtpThreads;
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float s_val[kMtpSimdGroups];
+  threadgroup uint s_id[kMtpSimdGroups];
+  const uint quads = p.vocab_size / 4u;
+  const uint stride_q = p.shards * kMtpThreads;
+  device const float4 *logits4 = reinterpret_cast<device const float4 *>(logits);
   float best_v = -INFINITY;
-  uint best_i = 0;
-  for (uint idx = group * kMtpThreads + tid; idx < p.vocab_size; idx += stride) {
+  uint best_i = 0xffffffffu;
+  for (uint q = group * kMtpThreads + tid; q < quads; q += stride_q) {
+    const float4 v4 = logits4[q];
+    const uint base = q * 4u;
+#pragma unroll
+    for (uint k = 0; k < 4u; ++k) {
+      const float v = v4[k];
+      const uint idx = base + k;
+      if (v > best_v || (v == best_v && idx < best_i)) {
+        best_v = v;
+        best_i = idx;
+      }
+    }
+  }
+  const uint tail_start = quads * 4u;
+  if (group == 0 && tail_start + tid < p.vocab_size) {
+    const uint idx = tail_start + tid;
     const float v = logits[idx];
     if (v > best_v || (v == best_v && idx < best_i)) {
       best_v = v;
       best_i = idx;
     }
   }
-  s_val[tid] = best_v;
-  s_id[tid] = best_i;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint off = kMtpThreads / 2; off > 0; off >>= 1) {
-    if (tid < off) {
-      const float ov = s_val[tid + off];
-      const uint oi = s_id[tid + off];
-      if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_id[tid])) {
-        s_val[tid] = ov;
-        s_id[tid] = oi;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float sg_v = simd_max(best_v);
+  const uint sg_i = simd_min(best_v == sg_v ? best_i : 0xffffffffu);
+  if (lane == 0) {
+    s_val[sg] = sg_v;
+    s_id[sg] = sg_i;
   }
-  if (tid == 0) {
-    partial_vals[group] = s_val[0];
-    partial_ids[group] = s_id[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const float v = lane < kMtpSimdGroups ? s_val[lane] : -INFINITY;
+    const float g_v = simd_max(v);
+    const uint g_i = simd_min((lane < kMtpSimdGroups && v == g_v) ? s_id[lane] : 0xffffffffu);
+    if (lane == 0) {
+      partial_vals[group] = g_v;
+      partial_ids[group] = g_i;
+    }
   }
 }
 
@@ -304,11 +389,13 @@ kernel void mtp_argmax_reduce(device const float *partial_vals [[buffer(0)]],
                               device const uint *partial_ids [[buffer(1)]],
                               device uint *out_token [[buffer(2)]],
                               constant MtpArgmaxParams &p [[buffer(3)]],
-                              uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float s_val[kMtpThreads];
-  threadgroup uint s_id[kMtpThreads];
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float s_val[kMtpSimdGroups];
+  threadgroup uint s_id[kMtpSimdGroups];
   float best_v = -INFINITY;
-  uint best_i = 0;
+  uint best_i = 0xffffffffu;
   for (uint idx = tid; idx < p.shards; idx += kMtpThreads) {
     const float v = partial_vals[idx];
     const uint i = partial_ids[idx];
@@ -317,21 +404,19 @@ kernel void mtp_argmax_reduce(device const float *partial_vals [[buffer(0)]],
       best_i = i;
     }
   }
-  s_val[tid] = best_v;
-  s_id[tid] = best_i;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint off = kMtpThreads / 2; off > 0; off >>= 1) {
-    if (tid < off) {
-      const float ov = s_val[tid + off];
-      const uint oi = s_id[tid + off];
-      if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_id[tid])) {
-        s_val[tid] = ov;
-        s_id[tid] = oi;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float sg_v = simd_max(best_v);
+  const uint sg_i = simd_min(best_v == sg_v ? best_i : 0xffffffffu);
+  if (lane == 0) {
+    s_val[sg] = sg_v;
+    s_id[sg] = sg_i;
   }
-  if (tid == 0) out_token[0] = s_id[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const float v = lane < kMtpSimdGroups ? s_val[lane] : -INFINITY;
+    const float g_v = simd_max(v);
+    const uint g_i = simd_min((lane < kMtpSimdGroups && v == g_v) ? s_id[lane] : 0xffffffffu);
+    if (lane == 0) out_token[0] = g_i;
+  }
 }
 
 // GPU-side capture after verify commit: reads lane_layout[lane] and retained_rows[lane]

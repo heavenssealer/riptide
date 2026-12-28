@@ -406,8 +406,9 @@ void Qwen4MtpDraft::addSetTailHidden(metal::CommandGraph &graph, uint32_t lane,
   st.hasTailHidden = true;
 }
 
-void Qwen4MtpDraft::addMix(metal::CommandGraph &graph, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
-                           uint32_t rows, bool combines, const ops::Projection *next) const {
+ops::PreparedInput Qwen4MtpDraft::addMix(metal::CommandGraph &graph, const Qwen4HyperWeights &hyper,
+                                         metal::MetalBuffer output, uint32_t rows, bool combines,
+                                         const ops::Projection *next) const {
   const ops::Linear &lin = operators_.linear();
   const ops::HyperShape hs = hyperShape(layout_);
   const ops::LinearScratch ls{
@@ -442,8 +443,8 @@ void Qwen4MtpDraft::addMix(metal::CommandGraph &graph, const Qwen4HyperWeights &
             hyper.up, upPlan);
   }
   const ops::LinearInput nextLayout = next ? lin.plan(*next, rows).input() : ops::LinearInput::Plain;
-  static_cast<void>(
-      ops::HyperConnection::addMix(graph, scratch_.normalized, scratch_.gate, std::move(output), hs, rows, ls, nextLayout));
+  return ops::HyperConnection::addMix(graph, scratch_.normalized, scratch_.gate, std::move(output), hs, rows, ls,
+                                      nextLayout);
 }
 
 void Qwen4MtpDraft::addForward(metal::CommandGraph &graph, uint32_t lane, uint32_t rows,
@@ -493,8 +494,11 @@ void Qwen4MtpDraft::addForward(metal::CommandGraph &graph, uint32_t lane, uint32
                        kMaxIngestRows, layout_.rotaryPairs);
 
   // 5. Attention hyper-connection mix -> QKV projection -> Q/K norm + RoPE + KV write -> GQA + gate -> O proj.
-  addMix(graph, weights_.mixerHyper, scratch_.mixed, rows, false, nullptr);
-  lin.addProjection(graph, scratch_.mixed, weights_.attention.inputProjection, scratch_.qkv, rows, ls);
+  ops::PreparedInput qkvPrepared =
+      addMix(graph, weights_.mixerHyper, scratch_.mixed, rows, false, &weights_.attention.inputProjection);
+  const ops::LinearPlan qkvPlan = lin.plan(weights_.attention.inputProjection, rows);
+  lin.add(graph, {.input = scratch_.mixed, .output = scratch_.qkv, .scratch = ls, .prepared = std::move(qkvPrepared)},
+          weights_.attention.inputProjection, qkvPlan);
 
   const metal::MtpQkvParams qkvParams{rows,
                                       layout_.attentionQueryHeads,
@@ -518,13 +522,15 @@ void Qwen4MtpDraft::addForward(metal::CommandGraph &graph, uint32_t lane, uint32
                                         st.kvWritePos,
                                         kRingTokens,
                                         1.0F / std::sqrt(static_cast<float>(layout_.attentionHeadDimension))};
-  graph.add("mtp_attention_bf16", {scratch_.queries, scratch_.qkv, st.kvK, st.kvV, scratch_.attnOut}, attnParams,
-            {layout_.attentionQueryHeads, rows, 1u}, {layout_.attentionHeadDimension, 1u, 1u});
+  const bool sg32Attn = layout_.attentionHeadDimension == 256u;
+  graph.add(sg32Attn ? "mtp_attention_bf16_sg32" : "mtp_attention_bf16",
+            {scratch_.queries, scratch_.qkv, st.kvK, st.kvV, scratch_.attnOut}, attnParams,
+            {layout_.attentionQueryHeads, rows, 1u}, {sg32Attn ? 32u : layout_.attentionHeadDimension, 1u, 1u});
 
   lin.addProjection(graph, scratch_.attnOut, weights_.attention.outputProjection, scratch_.branch, rows, ls);
 
   // 6. FFN hyper-connection mix (combines attn branch) -> 256-expert Kitani MoE -> combine.
-  addMix(graph, weights_.ffnHyper, scratch_.mixed, rows, true, nullptr);
+  static_cast<void>(addMix(graph, weights_.ffnHyper, scratch_.mixed, rows, true, nullptr));
   const ops::MoePlan moePlan =
       operators_.moe(layout_.moeBlockShape(), weights_.ffn.router.formatId, rows, ops::StepKind::Decode);
   const ops::MoeBuffers moeBufs{
@@ -534,10 +540,17 @@ void Qwen4MtpDraft::addForward(metal::CommandGraph &graph, uint32_t lane, uint32
 
   if (computeArgmax) {
     // Combine FFN branch into streams inside headHyper's addMix, then run shared lm_head on the last row!
-    addMix(graph, weights_.headHyper, scratch_.mixed, rows, true, nullptr);
+    ops::PreparedInput headPrepared =
+        addMix(graph, weights_.headHyper, scratch_.mixed, rows, true, rows == 1u ? &logitsProjection : nullptr);
     const uint64_t rowBytes = uint64_t{H} * sizeof(uint16_t);
     const metal::MetalBuffer lastMixed = sliceRows(scratch_.mixed, rows - 1, 1, rowBytes);
-    lin.addProjection(graph, lastMixed, logitsProjection, scratch_.logits, 1, ls);
+    const ops::LinearPlan headPlan = lin.plan(logitsProjection, 1);
+    lin.add(graph,
+            {.input = lastMixed,
+             .output = scratch_.logits,
+             .scratch = ls,
+             .prepared = rows == 1u ? std::move(headPrepared) : ops::PreparedInput{}},
+            logitsProjection, headPlan);
 
     constexpr uint32_t kShards = 128;
     const metal::MtpArgmaxParams amParams{layout_.vocabularySize, kShards, 0u, 0u};

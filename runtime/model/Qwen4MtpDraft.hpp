@@ -207,8 +207,8 @@ private:
   Qwen4MtpDraft(metal::MetalBackend &backend, Qwen4MtpWeights weights, Qwen4ExpLayout layout,
                 const ops::ExecutionPlans &operators, uint32_t lanes, Mode mode);
 
-  void addMix(metal::CommandGraph &graph, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
-              uint32_t rows, bool combines, const ops::Projection *next = nullptr) const;
+  ops::PreparedInput addMix(metal::CommandGraph &graph, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
+                            uint32_t rows, bool combines, const ops::Projection *next = nullptr) const;
 
   metal::MetalBackend &backend_;
   Qwen4MtpWeights weights_;

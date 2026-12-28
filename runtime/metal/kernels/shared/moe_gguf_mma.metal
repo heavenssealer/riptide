@@ -29,20 +29,12 @@ inline void kitani_dot_q4k_pair(device const bfloat *x, uint input_size,
   first = 0.0f;
   second = 0.0f;
   uint g = half_id;
-  FmtQ4K::Payload wa = FmtQ4K::load(ta0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-  FmtQ4K::Payload wb = FmtQ4K::load(tb0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
   for (uint u = 0; u < units; ++u) {
-    const FmtQ4K::Meta ma = FmtQ4K::loadMeta(tameta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
-    const FmtQ4K::Meta mb = FmtQ4K::loadMeta(tbmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (uint s = 0; s < 4; ++s) {
       const ushort j = ushort(s * 2 + half_id);
-      const FmtQ4K::Payload cur_a = wa, cur_b = wb;
-      const uint ng = g + 2;
-      if (ng < groups) {
-        wa = FmtQ4K::load(ta0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-        wb = FmtQ4K::load(tb0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-      }
+      const FmtQ4K::Payload cur_a = FmtQ4K::load(ta0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      const FmtQ4K::Payload cur_b = FmtQ4K::load(tb0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
       device const uint2 *xr = reinterpret_cast<device const uint2 *>(x + g * 32);
       float sa_q = 0.0f, sb_q = 0.0f, xsum = 0.0f;
 #pragma unroll
@@ -75,11 +67,13 @@ inline void kitani_dot_q4k_pair(device const bfloat *x, uint input_size,
         sb_q += b0v.x * x0.x + b0v.y * x0.y + b1v.x * x1.x + b1v.y * x1.y +
                 b2v.x * x2.x + b2v.y * x2.y + b3v.x * x3.x + b3v.y * x3.y;
       }
+      const FmtQ4K::Meta ma = FmtQ4K::loadMeta(tameta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+      const FmtQ4K::Meta mb = FmtQ4K::loadMeta(tbmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
       const QuantCoef ka = FmtQ4K::coef(ma, j);
       const QuantCoef kb = FmtQ4K::coef(mb, j);
       first += (ka.s.x * kSubScale) * sa_q + ka.m.x * xsum;
       second += (kb.s.x * kSubScale) * sb_q + kb.m.x * xsum;
-      g = ng;
+      g += 2;
     }
   }
   first += simd_shuffle_xor(first, 16);
@@ -87,8 +81,7 @@ inline void kitani_dot_q4k_pair(device const bfloat *x, uint input_size,
 }
 
 // Ultra-lean 2-row factored subnormal Q4_K paired gate/up dot product:
-// loads & decodes weights ONCE for both rows (+5 float regs vs 1-row), avoiding
-// padded 8-row MMA on 2-row tiles (~3x fewer ALU ops).
+// loads weights ONCE for both rows, avoiding padded 8-row MMA on 2-row tiles.
 inline void kitani_dot_q4k_pair2(device const bfloat *x0_ptr, device const bfloat *x1_ptr,
                                  uint input_size,
                                  device uchar *a0, device uchar *ameta,
@@ -106,20 +99,12 @@ inline void kitani_dot_q4k_pair2(device const bfloat *x0_ptr, device const bfloa
   first0 = 0.0f; second0 = 0.0f;
   first1 = 0.0f; second1 = 0.0f;
   uint g = half_id;
-  FmtQ4K::Payload wa = FmtQ4K::load(ta0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-  FmtQ4K::Payload wb = FmtQ4K::load(tb0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
   for (uint u = 0; u < units; ++u) {
-    const FmtQ4K::Meta ma = FmtQ4K::loadMeta(tameta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
-    const FmtQ4K::Meta mb = FmtQ4K::loadMeta(tbmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (uint s = 0; s < 4; ++s) {
       const ushort j = ushort(s * 2 + half_id);
-      const FmtQ4K::Payload cur_a = wa, cur_b = wb;
-      const uint ng = g + 2;
-      if (ng < groups) {
-        wa = FmtQ4K::load(ta0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-        wb = FmtQ4K::load(tb0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
-      }
+      const FmtQ4K::Payload cur_a = FmtQ4K::load(ta0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      const FmtQ4K::Payload cur_b = FmtQ4K::load(tb0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
       device const uint2 *xr0 = reinterpret_cast<device const uint2 *>(x0_ptr + g * 32);
       device const uint2 *xr1 = reinterpret_cast<device const uint2 *>(x1_ptr + g * 32);
       float sa0 = 0.0f, sb0 = 0.0f, xs0 = 0.0f;
@@ -127,17 +112,7 @@ inline void kitani_dot_q4k_pair2(device const bfloat *x0_ptr, device const bfloa
 #pragma unroll
       for (ushort c = 0; c < 4; ++c) {
         const uint qa = cur_a.a[c], qah = qa >> 8;
-        const float2 a0v = float2(as_type<half2>(qa & 0x000F000Fu));
-        const float2 a1v = float2(as_type<half2>(qa & 0x00F000F0u));
-        const float2 a2v = float2(as_type<half2>(qah & 0x000F000Fu));
-        const float2 a3v = float2(as_type<half2>(qah & 0x00F000F0u));
-
         const uint qb = cur_b.a[c], qbh = qb >> 8;
-        const float2 b0v = float2(as_type<half2>(qb & 0x000F000Fu));
-        const float2 b1v = float2(as_type<half2>(qb & 0x00F000F0u));
-        const float2 b2v = float2(as_type<half2>(qbh & 0x000F000Fu));
-        const float2 b3v = float2(as_type<half2>(qbh & 0x00F000F0u));
-
         {
           const uint2 lo_raw = xr0[c], hi_raw = xr0[4 + c];
           const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
@@ -146,8 +121,16 @@ inline void kitani_dot_q4k_pair2(device const bfloat *x0_ptr, device const bfloa
           const float2 x3_r = float2(as_type<bfloat2>(hi_raw.y));
           xs0 += (x0.x + x0.y) + (x1_r.x + x1_r.y) + (x2.x + x2.y) + (x3_r.x + x3_r.y);
           const float2 x1 = x1_r * 0.0625f, x3 = x3_r * 0.0625f;
+          const float2 a0v = float2(as_type<half2>(qa & 0x000F000Fu));
+          const float2 a1v = float2(as_type<half2>(qa & 0x00F000F0u));
+          const float2 a2v = float2(as_type<half2>(qah & 0x000F000Fu));
+          const float2 a3v = float2(as_type<half2>(qah & 0x00F000F0u));
           sa0 += a0v.x * x0.x + a0v.y * x0.y + a1v.x * x1.x + a1v.y * x1.y +
                  a2v.x * x2.x + a2v.y * x2.y + a3v.x * x3.x + a3v.y * x3.y;
+          const float2 b0v = float2(as_type<half2>(qb & 0x000F000Fu));
+          const float2 b1v = float2(as_type<half2>(qb & 0x00F000F0u));
+          const float2 b2v = float2(as_type<half2>(qbh & 0x000F000Fu));
+          const float2 b3v = float2(as_type<half2>(qbh & 0x00F000F0u));
           sb0 += b0v.x * x0.x + b0v.y * x0.y + b1v.x * x1.x + b1v.y * x1.y +
                  b2v.x * x2.x + b2v.y * x2.y + b3v.x * x3.x + b3v.y * x3.y;
         }
@@ -159,12 +142,22 @@ inline void kitani_dot_q4k_pair2(device const bfloat *x0_ptr, device const bfloa
           const float2 x3_r = float2(as_type<bfloat2>(hi_raw.y));
           xs1 += (x0.x + x0.y) + (x1_r.x + x1_r.y) + (x2.x + x2.y) + (x3_r.x + x3_r.y);
           const float2 x1 = x1_r * 0.0625f, x3 = x3_r * 0.0625f;
+          const float2 a0v = float2(as_type<half2>(qa & 0x000F000Fu));
+          const float2 a1v = float2(as_type<half2>(qa & 0x00F000F0u));
+          const float2 a2v = float2(as_type<half2>(qah & 0x000F000Fu));
+          const float2 a3v = float2(as_type<half2>(qah & 0x00F000F0u));
           sa1 += a0v.x * x0.x + a0v.y * x0.y + a1v.x * x1.x + a1v.y * x1.y +
                  a2v.x * x2.x + a2v.y * x2.y + a3v.x * x3.x + a3v.y * x3.y;
+          const float2 b0v = float2(as_type<half2>(qb & 0x000F000Fu));
+          const float2 b1v = float2(as_type<half2>(qb & 0x00F000F0u));
+          const float2 b2v = float2(as_type<half2>(qbh & 0x000F000Fu));
+          const float2 b3v = float2(as_type<half2>(qbh & 0x00F000F0u));
           sb1 += b0v.x * x0.x + b0v.y * x0.y + b1v.x * x1.x + b1v.y * x1.y +
                  b2v.x * x2.x + b2v.y * x2.y + b3v.x * x3.x + b3v.y * x3.y;
         }
       }
+      const FmtQ4K::Meta ma = FmtQ4K::loadMeta(tameta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
+      const FmtQ4K::Meta mb = FmtQ4K::loadMeta(tbmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
       const QuantCoef ka = FmtQ4K::coef(ma, j);
       const QuantCoef kb = FmtQ4K::coef(mb, j);
       const float as = ka.s.x * kSubScale, am = ka.m.x;
@@ -173,7 +166,7 @@ inline void kitani_dot_q4k_pair2(device const bfloat *x0_ptr, device const bfloa
       second0 += bs * sb0 + bm * xs0;
       first1 += as * sa1 + am * xs1;
       second1 += bs * sb1 + bm * xs1;
-      g = ng;
+      g += 2;
     }
   }
   first0 += simd_shuffle_xor(first0, 16);
@@ -201,7 +194,7 @@ inline void kitani_mma_q4k(device const bfloat *row0, device const bfloat *row1,
   device uchar *base_m = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + base_row) * FmtQ4K::MetaBytes;
   for (uint u = 0; u < units; ++u) {
     const ulong meta_u = ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes;
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (ushort s = 0; s < 8; ++s) {
       const uint g = u * 8 + s;
       const uint xoff = g * 32 + 4 * c_x;
@@ -220,45 +213,16 @@ inline void kitani_mma_q4k(device const bfloat *row0, device const bfloat *row1,
       const float2 b1 = b1_r * 0.0625f;
       const float2 b3 = b3_r * 0.0625f;
 
-      simdgroup_float8x8 B0, B1, B2, B3;
-      sgmatrix::te(B0) = b0;
-      sgmatrix::te(B1) = b1;
-      sgmatrix::te(B2) = b2;
-      sgmatrix::te(B3) = b3;
       const ulong w_g = ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0;
 #pragma unroll
       for (uint i = 0; i < FN; ++i) {
         const uint w = *reinterpret_cast<device const uint *>(base_w0 + w_g + ulong(8 * i) * FmtQ4K::P0);
         const uint wh = w >> 8;
         float2 sq = float2(0.0f);
-        {
-          simdgroup_half8x8 A; simdgroup_float8x8 C, D;
-          sgmatrix::te(A) = as_type<half2>(w & 0x000F000Fu);
-          sgmatrix::te(C) = sq;
-          simdgroup_multiply_accumulate(D, A, B0, C);
-          sq = sgmatrix::te(D);
-        }
-        {
-          simdgroup_half8x8 A; simdgroup_float8x8 C, D;
-          sgmatrix::te(A) = as_type<half2>(w & 0x00F000F0u);
-          sgmatrix::te(C) = sq;
-          simdgroup_multiply_accumulate(D, A, B1, C);
-          sq = sgmatrix::te(D);
-        }
-        {
-          simdgroup_half8x8 A; simdgroup_float8x8 C, D;
-          sgmatrix::te(A) = as_type<half2>(wh & 0x000F000Fu);
-          sgmatrix::te(C) = sq;
-          simdgroup_multiply_accumulate(D, A, B2, C);
-          sq = sgmatrix::te(D);
-        }
-        {
-          simdgroup_half8x8 A; simdgroup_float8x8 C, D;
-          sgmatrix::te(A) = as_type<half2>(wh & 0x00F000F0u);
-          sgmatrix::te(C) = sq;
-          simdgroup_multiply_accumulate(D, A, B3, C);
-          sq = sgmatrix::te(D);
-        }
+        sgmatrix::mma_mixed(sq, as_type<half2>(w & 0x000F000Fu), b0);
+        sgmatrix::mma_mixed(sq, as_type<half2>(w & 0x00F000F0u), b1);
+        sgmatrix::mma_mixed(sq, as_type<half2>(wh & 0x000F000Fu), b2);
+        sgmatrix::mma_mixed(sq, as_type<half2>(wh & 0x00F000F0u), b3);
         const FmtQ4K::Meta m = FmtQ4K::loadMeta(base_m + meta_u + ulong(8 * i) * FmtQ4K::MetaBytes);
         const QuantCoef k = FmtQ4K::coef(m, s);
         acc[i][0] += (k.s.x * kSubScale) * sq + k.m.x * xsum;
@@ -286,7 +250,7 @@ inline void kitani_mma_q6k(device const bfloat *row0, device const bfloat *row1,
   device uchar *base_m = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + base_row) * FmtQ6K::MetaBytes;
   for (uint u = 0; u < units; ++u) {
     const ulong meta_u = ulong(u) * QUANT_TILE_ROWS * FmtQ6K::MetaBytes;
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (ushort s = 0; s < 8; ++s) {
       const uint g = u * 8 + s;
       const uint xoff = g * 32 + 4 * c_x;
@@ -305,11 +269,6 @@ inline void kitani_mma_q6k(device const bfloat *row0, device const bfloat *row1,
       const float2 b1 = b1_r * 0.0625f;
       const float2 b3 = b3_r * 0.0625f;
 
-      simdgroup_float8x8 B0, B1, B2, B3;
-      sgmatrix::te(B0) = b0;
-      sgmatrix::te(B1) = b1;
-      sgmatrix::te(B2) = b2;
-      sgmatrix::te(B3) = b3;
       const ulong w_g0 = ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P0;
       const ulong w_g1 = ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P1;
 #pragma unroll
@@ -319,34 +278,10 @@ inline void kitani_mma_q6k(device const bfloat *row0, device const bfloat *row1,
         const uint wh = wl >> 8;
         const uint hl = qh << 4, hh = qh >> 4;
         float2 slo = float2(0.0f), shi = float2(0.0f);
-        {
-          simdgroup_half8x8 A; simdgroup_float8x8 C, D;
-          sgmatrix::te(A) = as_type<half2>((wl & 0x000F000Fu) | (hl & 0x00300030u));
-          sgmatrix::te(C) = slo;
-          simdgroup_multiply_accumulate(D, A, B0, C);
-          slo = sgmatrix::te(D);
-        }
-        {
-          simdgroup_half8x8 A; simdgroup_float8x8 C, D;
-          sgmatrix::te(A) = as_type<half2>((wl & 0x00F000F0u) | (hl & 0x03000300u));
-          sgmatrix::te(C) = slo;
-          simdgroup_multiply_accumulate(D, A, B1, C);
-          slo = sgmatrix::te(D);
-        }
-        {
-          simdgroup_half8x8 A; simdgroup_float8x8 C, D;
-          sgmatrix::te(A) = as_type<half2>((wh & 0x000F000Fu) | (hh & 0x00300030u));
-          sgmatrix::te(C) = shi;
-          simdgroup_multiply_accumulate(D, A, B2, C);
-          shi = sgmatrix::te(D);
-        }
-        {
-          simdgroup_half8x8 A; simdgroup_float8x8 C, D;
-          sgmatrix::te(A) = as_type<half2>((wh & 0x00F000F0u) | (hh & 0x03000300u));
-          sgmatrix::te(C) = shi;
-          simdgroup_multiply_accumulate(D, A, B3, C);
-          shi = sgmatrix::te(D);
-        }
+        sgmatrix::mma_mixed(slo, as_type<half2>((wl & 0x000F000Fu) | (hl & 0x00300030u)), b0);
+        sgmatrix::mma_mixed(shi, as_type<half2>((wh & 0x000F000Fu) | (hh & 0x00300030u)), b2);
+        sgmatrix::mma_mixed(slo, as_type<half2>((wl & 0x00F000F0u) | (hl & 0x03000300u)), b1);
+        sgmatrix::mma_mixed(shi, as_type<half2>((wh & 0x00F000F0u) | (hh & 0x03000300u)), b3);
         const FmtQ6K::Meta m = FmtQ6K::loadMeta(base_m + meta_u + ulong(8 * i) * FmtQ6K::MetaBytes);
         const QuantCoef k = FmtQ6K::coef(m, s);
         acc[i][0] += ((k.s.x * kSubScale) * slo + (-32.0f * k.s.x) * xlo) +
@@ -367,14 +302,10 @@ inline float kitani_dot_q4k_1(device const bfloat *x, uint input_size,
   device uchar *tw0 = w0 + at * FmtQ4K::P0, *tmeta = meta + meta_at * FmtQ4K::MetaBytes;
   float total = 0.0f;
   uint g = 0;
-  FmtQ4K::Payload w = FmtQ4K::load(tw0, nullptr);
   for (uint u = 0; u < units; ++u) {
-    const FmtQ4K::Meta m = FmtQ4K::loadMeta(tmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (ushort s = 0; s < 8; ++s) {
-      const FmtQ4K::Payload cur = w;
-      const uint ng = g + 1;
-      if (ng < groups) w = FmtQ4K::load(tw0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      const FmtQ4K::Payload cur = FmtQ4K::load(tw0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
       device const uint2 *xr = reinterpret_cast<device const uint2 *>(x + g * 32);
       float sq = 0.0f, xsum = 0.0f;
 #pragma unroll
@@ -394,9 +325,10 @@ inline float kitani_dot_q4k_1(device const bfloat *x, uint input_size,
         sq += w0v.x * x0.x + w0v.y * x0.y + w1v.x * x1.x + w1v.y * x1.y +
               w2v.x * x2.x + w2v.y * x2.y + w3v.x * x3.x + w3v.y * x3.y;
       }
+      const FmtQ4K::Meta m = FmtQ4K::loadMeta(tmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
       const QuantCoef k = FmtQ4K::coef(m, s);
       total += (k.s.x * kSubScale) * sq + k.m.x * xsum;
-      g = ng;
+      ++g;
     }
   }
   return total;
@@ -414,24 +346,16 @@ inline void kitani_dot_q4k_2(device const bfloat *x0_ptr, device const bfloat *x
   device uchar *tw0 = w0 + at * FmtQ4K::P0, *tmeta = meta + meta_at * FmtQ4K::MetaBytes;
   out0 = 0.0f; out1 = 0.0f;
   uint g = 0;
-  FmtQ4K::Payload w = FmtQ4K::load(tw0, nullptr);
   for (uint u = 0; u < units; ++u) {
-    const FmtQ4K::Meta m = FmtQ4K::loadMeta(tmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (ushort s = 0; s < 8; ++s) {
-      const FmtQ4K::Payload cur = w;
-      const uint ng = g + 1;
-      if (ng < groups) w = FmtQ4K::load(tw0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
+      const FmtQ4K::Payload cur = FmtQ4K::load(tw0 + ulong(g) * QUANT_TILE_ROWS * FmtQ4K::P0, nullptr);
       device const uint2 *xr0 = reinterpret_cast<device const uint2 *>(x0_ptr + g * 32);
       device const uint2 *xr1 = reinterpret_cast<device const uint2 *>(x1_ptr + g * 32);
       float sq0 = 0.0f, xs0 = 0.0f, sq1 = 0.0f, xs1 = 0.0f;
 #pragma unroll
       for (ushort c = 0; c < 4; ++c) {
         const uint q = cur.a[c], qh = q >> 8;
-        const float2 w0v = float2(as_type<half2>(q & 0x000F000Fu));
-        const float2 w1v = float2(as_type<half2>(q & 0x00F000F0u));
-        const float2 w2v = float2(as_type<half2>(qh & 0x000F000Fu));
-        const float2 w3v = float2(as_type<half2>(qh & 0x00F000F0u));
         {
           const uint2 lo_raw = xr0[c], hi_raw = xr0[4 + c];
           const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
@@ -440,6 +364,10 @@ inline void kitani_dot_q4k_2(device const bfloat *x0_ptr, device const bfloat *x
           const float2 x3_r = float2(as_type<bfloat2>(hi_raw.y));
           xs0 += (x0.x + x0.y) + (x1_r.x + x1_r.y) + (x2.x + x2.y) + (x3_r.x + x3_r.y);
           const float2 x1 = x1_r * 0.0625f, x3 = x3_r * 0.0625f;
+          const float2 w0v = float2(as_type<half2>(q & 0x000F000Fu));
+          const float2 w1v = float2(as_type<half2>(q & 0x00F000F0u));
+          const float2 w2v = float2(as_type<half2>(qh & 0x000F000Fu));
+          const float2 w3v = float2(as_type<half2>(qh & 0x00F000F0u));
           sq0 += w0v.x * x0.x + w0v.y * x0.y + w1v.x * x1.x + w1v.y * x1.y +
                  w2v.x * x2.x + w2v.y * x2.y + w3v.x * x3.x + w3v.y * x3.y;
         }
@@ -451,15 +379,20 @@ inline void kitani_dot_q4k_2(device const bfloat *x0_ptr, device const bfloat *x
           const float2 x3_r = float2(as_type<bfloat2>(hi_raw.y));
           xs1 += (x0.x + x0.y) + (x1_r.x + x1_r.y) + (x2.x + x2.y) + (x3_r.x + x3_r.y);
           const float2 x1 = x1_r * 0.0625f, x3 = x3_r * 0.0625f;
+          const float2 w0v = float2(as_type<half2>(q & 0x000F000Fu));
+          const float2 w1v = float2(as_type<half2>(q & 0x00F000F0u));
+          const float2 w2v = float2(as_type<half2>(qh & 0x000F000Fu));
+          const float2 w3v = float2(as_type<half2>(qh & 0x00F000F0u));
           sq1 += w0v.x * x0.x + w0v.y * x0.y + w1v.x * x1.x + w1v.y * x1.y +
                  w2v.x * x2.x + w2v.y * x2.y + w3v.x * x3.x + w3v.y * x3.y;
         }
       }
+      const FmtQ4K::Meta m = FmtQ4K::loadMeta(tmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ4K::MetaBytes);
       const QuantCoef k = FmtQ4K::coef(m, s);
       const float ks = k.s.x * kSubScale;
       out0 += ks * sq0 + k.m.x * xs0;
       out1 += ks * sq1 + k.m.x * xs1;
-      g = ng;
+      ++g;
     }
   }
 }
@@ -475,16 +408,12 @@ inline float kitani_dot_q6k_1(device const bfloat *x, uint input_size,
   device uchar *tw0 = w0 + at * FmtQ6K::P0, *tw1 = w1 + at * FmtQ6K::P1, *tmeta = meta + meta_at * FmtQ6K::MetaBytes;
   float total = 0.0f;
   uint g = 0;
-  FmtQ6K::Payload w = FmtQ6K::load(tw0, tw1);
   for (uint u = 0; u < units; ++u) {
     const FmtQ6K::Meta m = FmtQ6K::loadMeta(tmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ6K::MetaBytes);
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (ushort s = 0; s < 8; ++s) {
-      const FmtQ6K::Payload cur = w;
-      const uint ng = g + 1;
-      if (ng < groups)
-        w = FmtQ6K::load(tw0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ6K::P0,
-                         tw1 + ulong(ng) * QUANT_TILE_ROWS * FmtQ6K::P1);
+      const FmtQ6K::Payload cur = FmtQ6K::load(tw0 + ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P0,
+                                               tw1 + ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P1);
       device const uint2 *xr = reinterpret_cast<device const uint2 *>(x + g * 32);
       float slo = 0.0f, shi = 0.0f, xlo = 0.0f, xhi = 0.0f;
 #pragma unroll
@@ -510,7 +439,7 @@ inline float kitani_dot_q6k_1(device const bfloat *x, uint input_size,
       const QuantCoef k = FmtQ6K::coef(m, s);
       total += ((k.s.x * kSubScale) * slo + (-32.0f * k.s.x) * xlo) +
                ((k.s.y * kSubScale) * shi + (-32.0f * k.s.y) * xhi);
-      g = ng;
+      ++g;
     }
   }
   return total;
@@ -528,16 +457,12 @@ inline void kitani_dot_q6k_2(device const bfloat *x0_ptr, device const bfloat *x
   device uchar *tw0 = w0 + at * FmtQ6K::P0, *tw1 = w1 + at * FmtQ6K::P1, *tmeta = meta + meta_at * FmtQ6K::MetaBytes;
   out0 = 0.0f; out1 = 0.0f;
   uint g = 0;
-  FmtQ6K::Payload w = FmtQ6K::load(tw0, tw1);
   for (uint u = 0; u < units; ++u) {
     const FmtQ6K::Meta m = FmtQ6K::loadMeta(tmeta + ulong(u) * QUANT_TILE_ROWS * FmtQ6K::MetaBytes);
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (ushort s = 0; s < 8; ++s) {
-      const FmtQ6K::Payload cur = w;
-      const uint ng = g + 1;
-      if (ng < groups)
-        w = FmtQ6K::load(tw0 + ulong(ng) * QUANT_TILE_ROWS * FmtQ6K::P0,
-                         tw1 + ulong(ng) * QUANT_TILE_ROWS * FmtQ6K::P1);
+      const FmtQ6K::Payload cur = FmtQ6K::load(tw0 + ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P0,
+                                               tw1 + ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P1);
       device const uint2 *xr0 = reinterpret_cast<device const uint2 *>(x0_ptr + g * 32);
       device const uint2 *xr1 = reinterpret_cast<device const uint2 *>(x1_ptr + g * 32);
       float slo0 = 0.0f, shi0 = 0.0f, xlo0 = 0.0f, xhi0 = 0.0f;
@@ -547,10 +472,6 @@ inline void kitani_dot_q6k_2(device const bfloat *x0_ptr, device const bfloat *x
         const uint2 ch = FmtQ6K::chunk(cur, c);
         const uint ql = ch.x, qh = ch.x >> 8;
         const uint hl = ch.y << 4, hh = ch.y >> 4;
-        const float2 w0v = float2(as_type<half2>((ql & 0x000F000Fu) | (hl & 0x00300030u)));
-        const float2 w1v = float2(as_type<half2>((ql & 0x00F000F0u) | (hl & 0x03000300u)));
-        const float2 w2v = float2(as_type<half2>((qh & 0x000F000Fu) | (hh & 0x00300030u)));
-        const float2 w3v = float2(as_type<half2>((qh & 0x00F000F0u) | (hh & 0x03000300u)));
         {
           const uint2 lo_raw = xr0[c], hi_raw = xr0[4 + c];
           const float2 x0 = float2(as_type<bfloat2>(lo_raw.x));
@@ -560,6 +481,10 @@ inline void kitani_dot_q6k_2(device const bfloat *x0_ptr, device const bfloat *x
           xlo0 += (x0.x + x0.y) + (x1_r.x + x1_r.y);
           xhi0 += (x2.x + x2.y) + (x3_r.x + x3_r.y);
           const float2 x1 = x1_r * 0.0625f, x3 = x3_r * 0.0625f;
+          const float2 w0v = float2(as_type<half2>((ql & 0x000F000Fu) | (hl & 0x00300030u)));
+          const float2 w1v = float2(as_type<half2>((ql & 0x00F000F0u) | (hl & 0x03000300u)));
+          const float2 w2v = float2(as_type<half2>((qh & 0x000F000Fu) | (hh & 0x00300030u)));
+          const float2 w3v = float2(as_type<half2>((qh & 0x00F000F0u) | (hh & 0x03000300u)));
           slo0 += w0v.x * x0.x + w0v.y * x0.y + w1v.x * x1.x + w1v.y * x1.y;
           shi0 += w2v.x * x2.x + w2v.y * x2.y + w3v.x * x3.x + w3v.y * x3.y;
         }
@@ -572,6 +497,10 @@ inline void kitani_dot_q6k_2(device const bfloat *x0_ptr, device const bfloat *x
           xlo1 += (x0.x + x0.y) + (x1_r.x + x1_r.y);
           xhi1 += (x2.x + x2.y) + (x3_r.x + x3_r.y);
           const float2 x1 = x1_r * 0.0625f, x3 = x3_r * 0.0625f;
+          const float2 w0v = float2(as_type<half2>((ql & 0x000F000Fu) | (hl & 0x00300030u)));
+          const float2 w1v = float2(as_type<half2>((ql & 0x00F000F0u) | (hl & 0x03000300u)));
+          const float2 w2v = float2(as_type<half2>((qh & 0x000F000Fu) | (hh & 0x00300030u)));
+          const float2 w3v = float2(as_type<half2>((qh & 0x00F000F0u) | (hh & 0x03000300u)));
           slo1 += w0v.x * x0.x + w0v.y * x0.y + w1v.x * x1.x + w1v.y * x1.y;
           shi1 += w2v.x * x2.x + w2v.y * x2.y + w3v.x * x3.x + w3v.y * x3.y;
         }
@@ -581,7 +510,7 @@ inline void kitani_dot_q6k_2(device const bfloat *x0_ptr, device const bfloat *x
       const float sy = k.s.y * kSubScale, my = -32.0f * k.s.y;
       out0 += (sx * slo0 + mx * xlo0) + (sy * shi0 + my * xhi0);
       out1 += (sx * slo1 + mx * xlo1) + (sy * shi1 + my * xhi1);
-      g = ng;
+      ++g;
     }
   }
 }
